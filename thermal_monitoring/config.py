@@ -27,7 +27,22 @@ from typing import Optional
 from urllib.parse import urlparse
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+def _project_root() -> Path:
+    """Return the directory that owns mutable desktop application data.
+
+    PyInstaller places imported modules below its private ``_internal``
+    directory.  Using ``__file__`` in a frozen Windows build therefore points
+    configuration, datasets, logs, and calibration data at the wrong place.
+    Keep the existing source/Linux layout, but anchor a Windows executable to
+    the folder containing the executable itself.
+    """
+
+    if getattr(sys, "frozen", False) and os.name == "nt":
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
+
+
+PROJECT_ROOT = _project_root()
 CONFIG_ENV_VAR = "THERMOGUARD_CONFIG"
 FACTORY_MODE_ENV_VAR = "THERMOGUARD_FACTORY_MODE"
 FROZEN_STATE_ROOT = Path("/var/lib/thermoguard")
@@ -40,7 +55,7 @@ FACTORY_CONFIG_PATH = Path("/var/lib/thermoguard/config.json")
 # Keep this public string constant for callers that imported it previously.
 CONFIG_PATH = str(
     FROZEN_STATE_ROOT / "config.json"
-    if getattr(sys, "frozen", False)
+    if getattr(sys, "frozen", False) and os.name != "nt"
     else PROJECT_ROOT / "config.json"
 )
 OLD_ROI_CONFIG = str(PROJECT_ROOT / "roi_config.json")

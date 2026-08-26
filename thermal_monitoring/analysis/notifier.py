@@ -58,7 +58,7 @@ def _load_dotenv(dotenv_path: str | Path = DOTENV_PATH) -> None:
     if (
         dotenv_path.is_symlink()
         or not stat.S_ISREG(file_stat.st_mode)
-        or file_stat.st_uid != os.getuid()
+        or (hasattr(os, "getuid") and file_stat.st_uid != os.getuid())
         or not os.access(dotenv_path, os.W_OK)
     ):
         _log.warning(

@@ -242,7 +242,7 @@ def extract_all_rois_from_npy(npy_path: str, config: Optional[RoiConfig] = None)
         result.roi_name = entry.name
         result.db_roi_id = entry.db_roi_id
         results.append(result)
-
+    
     return results
 
 
