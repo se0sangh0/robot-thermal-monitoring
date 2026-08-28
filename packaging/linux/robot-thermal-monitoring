@@ -1,0 +1,34 @@
+#!/bin/sh
+# Per-user launcher installed by the portable .deb package.
+set -eu
+
+CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
+STATE_HOME=${XDG_STATE_HOME:-"$HOME/.local/state"}
+CANONICAL_CONFIG_HOME="$CONFIG_HOME/robot-thermal-monitoring"
+CANONICAL_STATE_HOME="$STATE_HOME/robot-thermal-monitoring"
+LEGACY_CONFIG_HOME="$CONFIG_HOME/thermoguard"
+LEGACY_STATE_HOME="$STATE_HOME/thermoguard"
+
+# Do not strand data created by package versions <= 1.0.1. Existing users keep
+# their legacy state location until they explicitly migrate it; fresh installs
+# use the official application slug.
+if [ ! -e "$CANONICAL_CONFIG_HOME/config.json" ] && \
+   [ -f "$LEGACY_CONFIG_HOME/config.json" ]; then
+    RUNTIME_CONFIG_HOME=$LEGACY_CONFIG_HOME
+    RUNTIME_STATE_HOME=$LEGACY_STATE_HOME
+else
+    RUNTIME_CONFIG_HOME=$CANONICAL_CONFIG_HOME
+    RUNTIME_STATE_HOME=$CANONICAL_STATE_HOME
+fi
+
+mkdir -p "$RUNTIME_CONFIG_HOME" "$RUNTIME_STATE_HOME/logs"
+chmod 700 \
+    "$RUNTIME_CONFIG_HOME" \
+    "$RUNTIME_STATE_HOME" \
+    "$RUNTIME_STATE_HOME/logs"
+
+export ROBOT_THERMAL_MONITORING_CONFIG="$RUNTIME_CONFIG_HOME/config.json"
+export ROBOT_THERMAL_MONITORING_DASHBOARD_ENV="$RUNTIME_CONFIG_HOME/dashboard.env"
+export ROBOT_THERMAL_MONITORING_LOG_DIR="$RUNTIME_STATE_HOME/logs"
+
+exec /opt/robot-thermal-monitoring/portable/robot-thermal-monitoring/robot-thermal-monitoring "$@"

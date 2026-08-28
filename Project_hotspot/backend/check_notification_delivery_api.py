@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional, Tuple
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 DELIVERIES_PATH = "/api/notification-deliveries"
-DIAGNOSTIC_MARKER = "ThermoGuard notification API diagnostic probe"
+DIAGNOSTIC_MARKER = "로봇 열화상 모니터링 notification API diagnostic probe"
 
 EXIT_OK = 0
 EXIT_ROUTE_MISSING = 2

@@ -1,4 +1,4 @@
-# ThermoGuard
+# 로봇 열화상 모니터링
 
 FLIR A50 Bi-spectrum 카메라로 산업용 로봇의 열 상태를 감시하고, 측정 결과를
 FastAPI와 MariaDB에 저장하며 Critical 이벤트를 Telegram으로 알리는 시제품입니다.
@@ -50,12 +50,12 @@ Warning은 빠른 재촬영을 위한 상태이며 알람 전송 조건이 아�
 ## 프로젝트 구조
 
 ```text
-ThermoGuard/
+로봇 열화상 모니터링/
 ├── dashboard.py
 ├── monitor.py                 # 차단된 과거 CLI 진입점
 ├── pipeline.py                # 차단된 과거 배치 진입점
-├── config.json
-├── .env.example
+├── config.example.json        # 공장 설치용 전체 설정 예시
+├── config.json                # 일반 실행 시 자동 생성되는 로컬 설정(Git 제외)
 ├── requirements.txt
 │
 ├── thermal_monitoring/
@@ -120,7 +120,7 @@ sudo apt install exiftool python3-tk libgl1
 개발 환경에서는 환경변수 파일을 만들고 실제 값을 입력합니다.
 
 ```bash
-cp .env.example .env
+cp deployment/env/robot-thermal-monitoring-dashboard.env.example .env
 ```
 
 ```dotenv
@@ -131,11 +131,14 @@ FASTAPI_URL=http://127.0.0.1:8000
 ```
 
 공장 장비에서는 불변 릴리스 안에 `.env`나 `config.json`을 만들지 않습니다.
-`/var/lib/thermoguard/dashboard.env`와 `/var/lib/thermoguard/config.json`을 쓰고,
-각각 `THERMOGUARD_DASHBOARD_ENV`, `THERMOGUARD_CONFIG`로 지정합니다. 대시보드
+`/var/lib/robot-thermal-monitoring/dashboard.env`와 `/var/lib/robot-thermal-monitoring/config.json`을 쓰고,
+각각 `ROBOT_THERMAL_MONITORING_DASHBOARD_ENV`, `ROBOT_THERMAL_MONITORING_CONFIG`로 지정합니다. 대시보드
 운영자는 코드에 고정된 `/run/thermoguard/dashboard.lock`을 공용으로 사용합니다.
-GUI는 `dashboard.env`와 `config.json`의 소유자인 전용 `thermoguard` 런타임 계정으로
-실행합니다. `thermoguard` 그룹은 root가 만든 lock 파일을 읽기 위한 용도일 뿐, 다른
+이 한 경로는 첫 명칭 변경 호환 코드가 legacy 설치 루트와 새 설치 루트에서 실행될
+때 이중 카메라 소유를 막기 위해 유지합니다. 잠금 기능이 없던 이전 바이너리는 전환
+전에 반드시 별도로 종료해야 합니다.
+GUI는 `dashboard.env`와 `config.json`의 소유자인 전용 `robot-thermal` 런타임 계정으로
+실행합니다. `robot-thermal` 그룹은 root가 만든 lock 파일을 읽기 위한 용도일 뿐, 다른
 계정에 비밀 파일이나 lock 파일의 쓰기 권한을 부여하지 않습니다.
 권한·런처·tmpfiles의 정확한 설치는
 [공장 전환 런북](deployment/FACTORY_RUNBOOK.ko.md)을 따릅니다.
@@ -166,8 +169,8 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 systemd로 설치된 운영 장비에서는 다음 서비스 로그를 확인합니다.
 
 ```bash
-sudo systemctl status hotspot-backend.service
-sudo journalctl -u hotspot-backend.service -n 200 --no-pager
+sudo systemctl status robot-thermal-monitoring-backend.service
+sudo journalctl -u robot-thermal-monitoring-backend.service -n 200 --no-pager
 ```
 
 `hotspot-flir-collector.service`는 대시보드와 중복 수집을 만들 수 있으므로
@@ -182,12 +185,12 @@ sudo journalctl -u hotspot-backend.service -n 200 --no-pager
 읽기 전용 점검을 먼저 통과해야 합니다.
 
 ```bash
-sudo -u thermoguard env \
-  THERMOGUARD_CONFIG=/var/lib/thermoguard/config.json \
-  THERMOGUARD_DASHBOARD_ENV=/var/lib/thermoguard/dashboard.env \
-  THERMOGUARD_LOG_DIR=/var/log/thermoguard \
-  THERMOGUARD_FACTORY_MODE=1 \
-  /opt/thermoguard/venv/bin/python -m thermal_monitoring.preflight --online
+sudo -u robot-thermal env \
+  ROBOT_THERMAL_MONITORING_CONFIG=/var/lib/robot-thermal-monitoring/config.json \
+  ROBOT_THERMAL_MONITORING_DASHBOARD_ENV=/var/lib/robot-thermal-monitoring/dashboard.env \
+  ROBOT_THERMAL_MONITORING_LOG_DIR=/var/log/robot-thermal-monitoring \
+  ROBOT_THERMAL_MONITORING_FACTORY_MODE=1 \
+  /opt/robot-thermal-monitoring/venv/bin/python -m thermal_monitoring.preflight --online
 ```
 
 `--online`은 카메라와 `/api/ready`를 조회하므로 승인된 시험 창에서만 사용합니다.
@@ -203,7 +206,7 @@ python schema_preflight.py --json --verify-fingerprint
 중단합니다. 그 다음에만 실행합니다.
 
 ```bash
-/usr/local/bin/thermoguard-dashboard
+/usr/local/bin/robot-thermal-monitoring
 ```
 
 개발 환경에서만 프로젝트 루트의 `python dashboard.py`를 직접 실행할 수 있습니다.
@@ -239,20 +242,20 @@ python schema_preflight.py --json --verify-fingerprint
 승인된 값을 채운 뒤 `preflight`로 검증합니다. 문서에 있는 일부 JSON 조각을 복사해
 새 설정을 만들면 엄격한 스키마를 충족하지 못할 수 있습니다. 공장에서는 다음처럼
 릴리스 밖의 일반 파일을 사용합니다. 예시의 데이터셋·오버레이·보정 행렬 경로도
-`/var/lib/thermoguard` 아래의 절대 경로이므로, 현장 전용 볼륨 하위 경로로 바꿀 경우
+`/var/lib/robot-thermal-monitoring` 아래의 절대 경로이므로, 현장 전용 볼륨 하위 경로로 바꿀 경우
 세 경로를 함께 검토합니다.
 
 ```bash
-install -o thermoguard -g thermoguard -m 0640 \
-  config.example.json /var/lib/thermoguard/config.json
-THERMOGUARD_CONFIG=/var/lib/thermoguard/config.json \
-THERMOGUARD_DASHBOARD_ENV=/var/lib/thermoguard/dashboard.env \
-THERMOGUARD_LOG_DIR=/var/log/thermoguard \
-THERMOGUARD_FACTORY_MODE=1 \
-  /opt/thermoguard/venv/bin/python -m thermal_monitoring.preflight
+install -o robot-thermal -g robot-thermal -m 0640 \
+  config.example.json /var/lib/robot-thermal-monitoring/config.json
+ROBOT_THERMAL_MONITORING_CONFIG=/var/lib/robot-thermal-monitoring/config.json \
+ROBOT_THERMAL_MONITORING_DASHBOARD_ENV=/var/lib/robot-thermal-monitoring/dashboard.env \
+ROBOT_THERMAL_MONITORING_LOG_DIR=/var/log/robot-thermal-monitoring \
+ROBOT_THERMAL_MONITORING_FACTORY_MODE=1 \
+  /opt/robot-thermal-monitoring/venv/bin/python -m thermal_monitoring.preflight
 ```
 
-Dashboard의 설정 저장은 `THERMOGUARD_CONFIG`가 가리키는 파일에 원자적으로
+Dashboard의 설정 저장은 `ROBOT_THERMAL_MONITORING_CONFIG`가 가리키는 파일에 원자적으로
 반영됩니다. 수동 편집과 Dashboard 저장을 동시에 수행하지 말고, 변경 전 백업·두 명
 교차 검토·preflight를 운영 절차로 둡니다.
 
@@ -338,7 +341,7 @@ thermal_dataset/
 
 애플리케이션 로그는 `logs/app.log`에 기록됩니다.
 
-`THERMOGUARD_LOG_DIR` 환경변수로만 로그 위치를 명시적으로 바꿀 수 있습니다.
+`ROBOT_THERMAL_MONITORING_LOG_DIR` 환경변수로만 로그 위치를 명시적으로 바꿀 수 있습니다.
 로그 초기화는 `config.json`을 생성·수정하지 않습니다.
 
 ```bash
@@ -369,6 +372,15 @@ GitHub Actions는 같은 소스에서 두 개의 독립된 Linux 패키지를 �
 CI는 ELF 아키텍처, Python 런타임 import, Xvfb 가상 화면에서 15초 실행 유지,
 기본 `config.json` 자동 생성 및 비밀·현장 파일 미포함 여부를 검사합니다.
 
+- Actions ZIP: `robot-thermal-monitoring-ubuntu22-amd64.zip`,
+  `robot-thermal-monitoring-ubuntu22-arm64.zip`
+- Debian 패키지: `robot-thermal-monitoring_<version>_<arch>.deb`
+- 설치 후 실행 명령: `robot-thermal-monitoring`
+
+새 이름을 반영하려면 이 변경을 GitHub에 올린 뒤 Actions를 다시 실행해 새 ZIP을
+받아야 합니다. 이전에 받은 `thermoguard-ubuntu22-*` ZIP의 내부 패키지명은 파일명만
+바꿔도 갱신되지 않습니다. 설치와 체크섬 검증 방법은 아래 패키징 문서를 따릅니다.
+
 자세한 사용 범위와 실제 장비에서 별도로 검증할 항목은
 [`packaging/linux/README.md`](packaging/linux/README.md)를 참고합니다.
 
@@ -381,10 +393,8 @@ MariaDB 및 장시간 수집은 실제 장비에서 별도 승인해야 합니�
 
 ## 관련 문서
 
-- [내부 연동 가이드](INTEGRATION_GUIDE.md)
 - [아키텍처](ARCHITECTURE.md)
-- [제품 설계 초안](product_design.md)
-- [백엔드·FLIR·FastAPI 운영 정리](Hotspot_Guard_2026-07-27_백엔드_FLIR_FastAPI_사용설명서포함_전체정리.md)
+- [공장 배포·전환 런북](deployment/FACTORY_RUNBOOK.ko.md)
 
 ## 보안
 

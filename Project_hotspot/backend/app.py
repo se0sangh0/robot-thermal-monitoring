@@ -8,11 +8,11 @@ from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 import json
 
-from database import engine
+from database import DB_NAME, engine
 from pydantic import BaseModel, Field
 
 app = FastAPI(
-    title="Hotspot Guard API",
+    title="로봇 열화상 모니터링 API",
     description="Jetson AGX Orin Local Backend Server",
     version="1.0.0",
 )
@@ -23,7 +23,10 @@ logger = logging.getLogger(__name__)
 def _diagnostic_endpoints_enabled() -> bool:
     """Keep development-only database inspection off in factory runtime."""
 
-    return os.environ.get("THERMOGUARD_DIAGNOSTIC_ENDPOINTS", "false").strip().lower() in {
+    configured = os.environ.get("ROBOT_THERMAL_MONITORING_DIAGNOSTIC_ENDPOINTS")
+    if configured is None:
+        configured = os.environ.get("THERMOGUARD_DIAGNOSTIC_ENDPOINTS", "false")
+    return configured.strip().lower() in {
         "1", "true", "yes", "on",
     }
 
@@ -258,7 +261,7 @@ class NotificationDeliveryCreate(BaseModel):
 @app.get("/")
 def home():
     return {
-        "system": "Hotspot Guard",
+        "system": "로봇 열화상 모니터링",
         "server": "Jetson AGX Orin",
         "status": "running"
     }
@@ -330,7 +333,7 @@ def get_tables():
             tables = [row[0] for row in result]
 
         return {
-            "database": "hotspot_guard",
+            "database": DB_NAME,
             "count": len(tables),
             "tables": tables
         }

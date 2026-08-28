@@ -1,0 +1,61 @@
+{
+  "camera": {
+    "ip": "192.168.0.51",
+    "capture_interval_sec": 30.0,
+    "warning_interval_sec": 5.0,
+    "gige_enabled": false,
+    "gige_device_index": 0
+  },
+  "identity": {
+    "camera_id": "CAM-01",
+    "robot_id": "Robot-01",
+    "factory_name": "",
+    "line_name": "",
+    "robot_name": "",
+    "factory_id": null,
+    "line_id": null,
+    "db_robot_id": null,
+    "db_camera_id": null
+  },
+  "roi": {
+    "x1": 0,
+    "y1": 0,
+    "x2": 640,
+    "y2": 480,
+    "baseline_temp": 35.0,
+    "warning_delta": 15.0,
+    "critical_delta": 25.0,
+    "rois": []
+  },
+  "monitoring": {
+    "process_interval_sec": 10.0,
+    "integrity_interval_sec": 60.0,
+    "metadata_interval_sec": 120.0,
+    "max_processed_cache": 10000,
+    "alarm_cooldown_sec": 600.0,
+    "cleanup_retention_days": 2
+  },
+  "hotspot": {
+    "min_size": 3,
+    "min_size_max": 10
+  },
+  "paths": {
+    "dataset_dir": "/var/lib/robot-thermal-monitoring/dataset",
+    "overlay_dir": "/var/lib/robot-thermal-monitoring/dataset/overlay",
+    "homography_path": "/var/lib/robot-thermal-monitoring/calibration/thermal_to_rgb.npy"
+  },
+  "display": {
+    "roi_display_width": 640,
+    "roi_display_height": 480,
+    "display_width": 800
+  },
+  "tools": {
+    "exiftool_path": "",
+    "mode": "both"
+  },
+  "backend": {
+    "url": "http://127.0.0.1:8000",
+    "enabled": false,
+    "timeout_sec": 5.0
+  }
+}

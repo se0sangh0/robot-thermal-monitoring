@@ -167,7 +167,7 @@ class CaptureSession:
         if factory_mode_enabled() and not dashboard_runtime_authorized():
             raise DashboardRuntimeAuthorizationError(
                 "Factory camera capture is authorized only through the active "
-                "ThermoGuard dashboard runtime. Start the approved dashboard "
+                "로봇 열화상 모니터링 dashboard runtime. Start the approved dashboard "
                 "launcher instead of importing CaptureSession directly."
             )
         with self._lifecycle_lock:

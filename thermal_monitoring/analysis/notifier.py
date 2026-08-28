@@ -26,19 +26,24 @@ _log = get_logger("analysis.notifier")
 # ------------------------------------------------------------
 # .env 파일 로드 (python-dotenv 없이 직접 파싱)
 # ------------------------------------------------------------
-DASHBOARD_ENV_VAR = "THERMOGUARD_DASHBOARD_ENV"
+DASHBOARD_ENV_VAR = "ROBOT_THERMAL_MONITORING_DASHBOARD_ENV"
+LEGACY_DASHBOARD_ENV_VAR = "THERMOGUARD_DASHBOARD_ENV"
 
 
 def _default_dotenv_path() -> Path:
     """Return the dashboard-only credential file without release coupling."""
 
     configured = os.environ.get(DASHBOARD_ENV_VAR, "").strip()
+    if not configured:
+        configured = os.environ.get(LEGACY_DASHBOARD_ENV_VAR, "").strip()
     if configured:
         return Path(os.path.expandvars(os.path.expanduser(configured))).resolve(
             strict=False
         )
     if getattr(sys, "frozen", False):
-        return Path("/var/lib/thermoguard/dashboard.env")
+        canonical = Path("/var/lib/robot-thermal-monitoring/dashboard.env")
+        legacy = Path("/var/lib/thermoguard/dashboard.env")
+        return legacy if legacy.is_file() and not canonical.exists() else canonical
     return Path(__file__).resolve().parents[2] / ".env"
 
 

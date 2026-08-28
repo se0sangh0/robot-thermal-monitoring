@@ -11,7 +11,7 @@ a = Analysis(
     [str(PROJECT_ROOT / 'dashboard.py')],
     pathex=[str(PROJECT_ROOT)],
     binaries=[],
-    # Runtime/site state is deliberately excluded.  The launcher or the
+    # Runtime/site state is deliberately excluded. The launcher or the
     # application creates config and log files outside the immutable bundle.
     datas=[],
     hiddenimports=[],
@@ -29,7 +29,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='thermoguard-dashboard',
+    name='robot-thermal-monitoring',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -49,5 +49,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='ThermoGuard',
+    name='robot-thermal-monitoring',
 )

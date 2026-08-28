@@ -8,7 +8,7 @@ fi
 
 BUNDLE_DIR=$1
 EXPECTED_ARCH=$2
-EXECUTABLE="$BUNDLE_DIR/thermoguard-dashboard"
+EXECUTABLE="$BUNDLE_DIR/robot-thermal-monitoring"
 
 test -x "$EXECUTABLE"
 FILE_OUTPUT=$(file "$EXECUTABLE")
@@ -24,23 +24,23 @@ esac
 
 SMOKE_ROOT=$(mktemp -d)
 trap 'rm -rf "$SMOKE_ROOT"' EXIT HUP INT TERM
-cp -a "$BUNDLE_DIR" "$SMOKE_ROOT/ThermoGuard"
+cp -a "$BUNDLE_DIR" "$SMOKE_ROOT/robot-thermal-monitoring"
 
 set +e
 xvfb-run -a timeout --signal=TERM 15s \
-    "$SMOKE_ROOT/ThermoGuard/thermoguard-dashboard"
+    "$SMOKE_ROOT/robot-thermal-monitoring/robot-thermal-monitoring"
 STATUS=$?
 set -e
 
 if [ "$STATUS" -ne 124 ]; then
     echo "Dashboard exited unexpectedly during the GUI smoke test (status=$STATUS)" >&2
-    if [ -f "$SMOKE_ROOT/ThermoGuard/logs/startup-error.log" ]; then
-        cat "$SMOKE_ROOT/ThermoGuard/logs/startup-error.log" >&2
+    if [ -f "$SMOKE_ROOT/robot-thermal-monitoring/logs/startup-error.log" ]; then
+        cat "$SMOKE_ROOT/robot-thermal-monitoring/logs/startup-error.log" >&2
     fi
     exit 1
 fi
 
-test -s "$SMOKE_ROOT/ThermoGuard/config.json"
+test -s "$SMOKE_ROOT/robot-thermal-monitoring/config.json"
 
 if find "$BUNDLE_DIR" -type f \( \
     -name '*.env' -o \

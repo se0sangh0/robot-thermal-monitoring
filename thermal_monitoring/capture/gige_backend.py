@@ -91,7 +91,7 @@ class GigeTemperatureReader:
         if factory_mode_enabled() and not dashboard_runtime_authorized():
             raise DashboardRuntimeAuthorizationError(
                 "Factory GigE acquisition is authorized only through the active "
-                "ThermoGuard dashboard runtime."
+                "로봇 열화상 모니터링 dashboard runtime."
             )
         if not _PYSPIN_AVAILABLE:
             _log.warning("PySpin not available - GigE temperature reader disabled")

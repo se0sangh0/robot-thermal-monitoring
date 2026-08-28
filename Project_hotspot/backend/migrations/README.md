@@ -21,12 +21,12 @@ DDL을 적용하는 위험을 피하기 위해, 현재 릴리스는 읽기 전�
 명령행에 쓰지 않는다. 이 파일은 root만 읽고, 점검 명령도 root가 실행한다.
 
 ```bash
-cd /opt/thermoguard/current/Project_hotspot/backend
+cd /opt/robot-thermal-monitoring/current/Project_hotspot/backend
 sudo /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   PYTHONDONTWRITEBYTECODE=1 \
-  THERMOGUARD_BACKEND_ENV=/etc/thermoguard/hotspot-backend.env \
-  /opt/thermoguard/venv/bin/python schema_preflight.py --verify-fingerprint --json
+  ROBOT_THERMAL_MONITORING_BACKEND_ENV=/etc/robot-thermal-monitoring/backend.env \
+  /opt/robot-thermal-monitoring/venv/bin/python schema_preflight.py --verify-fingerprint --json
 ```
 
 첫 명령은 `SHOW TABLES`로 필요한 테이블의 존재만 검사한다. 두 번째 명령은

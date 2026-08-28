@@ -1,6 +1,6 @@
-# Thermal Monitoring System — Architecture
+# 로봇 열화상 모니터링 — Architecture
 
-> **현재 운영 기준**: ThermoGuard의 수집·분석·상태 전이·알림·DB 기록은
+> **현재 운영 기준**: 로봇 열화상 모니터링의 수집·분석·상태 전이·알림·DB 기록은
 > 프로젝트 루트의 `python dashboard.py`로만 시작합니다. 이 문서에 남은
 > `MonitorSequencer`/batch pipeline 설명은 구현 이력을 위한 참고이며 실행 경로가
 > 아닙니다. FastAPI 백엔드는 대시보드의 지원 서비스로 계속 실행됩니다.
@@ -455,7 +455,7 @@ logger.py — 일자별 롤링 파일을 지원하는 중앙 로거
     포맷: 2026-07-20 14:32:15.123 [INFO ] [module.name] message
 
     로그 디렉토리: 프로젝트 루트 logs/
-                   (THERMOGUARD_LOG_DIR 환경변수로만 명시적 변경 가능)
+                   (ROBOT_THERMAL_MONITORING_LOG_DIR 환경변수로만 명시적 변경 가능)
 
     핸들러:
     ├── TimedRotatingFileHandler  — logs/YYYY-MM-DD.log, 자정 롤링

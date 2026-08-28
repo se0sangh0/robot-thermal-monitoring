@@ -1,4 +1,4 @@
-# ThermoGuard 의존성 기준선
+# 로봇 열화상 모니터링 의존성 기준선
 
 이 디렉터리는 공장 전환 후보 환경을 **같은 패키지 버전으로 재구성·검증**하기 위한
 source-controlled 기준선이다. 실행 중인 장비의 전역 Python, 서비스 가상환경 또는
@@ -23,13 +23,13 @@ source-controlled 기준선이다. 실행 중인 장비의 전역 Python, 서비
 ## 후보 환경 준비 절차
 
 아래 작업은 실제 서비스와 분리된 **새 후보 릴리스/가상환경**에서만 수행한다.
-`pip install`을 실행 중인 `/opt/thermoguard/venv`에 적용하지 않는다.
+`pip install`을 실행 중인 `/opt/robot-thermal-monitoring/venv`에 적용하지 않는다.
 
 ```bash
-python3.10 -m venv /opt/thermoguard/candidates/<release-id>/venv
-/opt/thermoguard/candidates/<release-id>/venv/bin/python -m pip install \
+python3.10 -m venv /opt/robot-thermal-monitoring/candidates/<release-id>/venv
+/opt/robot-thermal-monitoring/candidates/<release-id>/venv/bin/python -m pip install \
   -r requirements/factory-test.in
-/opt/thermoguard/candidates/<release-id>/venv/bin/python \
+/opt/robot-thermal-monitoring/candidates/<release-id>/venv/bin/python \
   requirements/verify_factory_baseline.py
 ```
 

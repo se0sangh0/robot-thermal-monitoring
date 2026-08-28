@@ -1,4 +1,4 @@
-"""Read-only database schema preflight for a ThermoGuard deployment.
+"""Read-only database schema preflight for a 로봇 열화상 모니터링 deployment.
 
 This command intentionally performs only metadata reads (``SHOW TABLES`` and,
 when requested, ``SHOW CREATE TABLE``).  It never creates, alters, migrates,
@@ -155,7 +155,7 @@ def _print_human_result(result: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only ThermoGuard database schema preflight",
+        description="Read-only 로봇 열화상 모니터링 database schema preflight",
     )
     parser.add_argument(
         "--manifest",

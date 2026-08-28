@@ -1,6 +1,6 @@
 [Unit]
-Description=ThermoGuard Hotspot Guard FastAPI backend
-Documentation=file:/opt/thermoguard/current/deployment/FACTORY_RUNBOOK.ko.md
+Description=로봇 열화상 모니터링 FastAPI backend
+Documentation=file:/opt/robot-thermal-monitoring/current/deployment/FACTORY_RUNBOOK.ko.md
 Wants=network-online.target
 After=network-online.target mariadb.service
 StartLimitIntervalSec=60
@@ -8,19 +8,19 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-User=thermoguard-backend
-Group=thermoguard-backend
-WorkingDirectory=/opt/thermoguard/current/Project_hotspot/backend
-EnvironmentFile=/etc/thermoguard/hotspot-backend.env
-# PID 1 reads this root-only file before the process drops to thermoguard-backend.
-Environment=THERMOGUARD_BACKEND_ENV=/etc/thermoguard/hotspot-backend.env
+User=robot-thermal-backend
+Group=robot-thermal-backend
+WorkingDirectory=/opt/robot-thermal-monitoring/current/Project_hotspot/backend
+EnvironmentFile=/etc/robot-thermal-monitoring/backend.env
+# PID 1 reads this root-only file before the process drops privileges.
+Environment=ROBOT_THERMAL_MONITORING_BACKEND_ENV=/etc/robot-thermal-monitoring/backend.env
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 
 # Fail before starting when the protected environment file is absent.
-ExecStartPre=+/usr/bin/test -r /etc/thermoguard/hotspot-backend.env
+ExecStartPre=+/usr/bin/test -r /etc/robot-thermal-monitoring/backend.env
 # One worker is intentional: it keeps the local service lifecycle deterministic.
-ExecStart=/opt/thermoguard/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000 --workers 1
+ExecStart=/opt/robot-thermal-monitoring/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000 --workers 1
 
 Restart=on-failure
 RestartSec=5

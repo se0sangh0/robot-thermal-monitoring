@@ -9,7 +9,7 @@ import sys
 def main() -> int:
     print(
         "flir_collector_backup.py is retired and cannot send measurements. "
-        "Use `python dashboard.py` from the ThermoGuard project root.",
+        "Use `python dashboard.py` from the 로봇 열화상 모니터링 project root.",
         file=sys.stderr,
     )
     return 2

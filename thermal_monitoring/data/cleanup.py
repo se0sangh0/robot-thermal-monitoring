@@ -35,7 +35,8 @@ _logger = get_logger("data.cleanup")
 
 _RELATIVE_SAVE_DIR = "thermal_dataset"
 _DEFAULT_RETENTION_DAYS = 2
-_DATASET_MARKER = ".thermoguard-dataset"
+_DATASET_MARKER = ".robot-thermal-monitoring-dataset"
+_LEGACY_DATASET_MARKER = ".thermoguard-dataset"
 _REPOSITORY_ROOT = os.path.realpath(
     os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
 )
@@ -43,7 +44,7 @@ _HOME_DIRECTORY = os.path.realpath(os.path.expanduser("~"))
 
 
 class DatasetSafetyError(ValueError):
-    """Raised when a directory is not safe to mark as a ThermoGuard dataset."""
+    """Raised when a directory is not safe to mark as an application dataset."""
 
 
 def _resolve_dataset_path(path: str | os.PathLike[str]) -> str:
@@ -66,7 +67,7 @@ def _unsafe_dataset_reason(path: str) -> str | None:
     if path == _HOME_DIRECTORY:
         return "the current user's home directory is never a valid dataset directory"
     if path == _REPOSITORY_ROOT:
-        return "the ThermoGuard repository root is never a valid dataset directory"
+        return "the 로봇 열화상 모니터링 repository root is never a valid dataset directory"
     if os.path.ismount(path):
         return "a filesystem mount root is never a valid dataset directory"
     if not os.path.isdir(path):
@@ -76,17 +77,18 @@ def _unsafe_dataset_reason(path: str) -> str | None:
 
 def _marker_reason(path: str) -> str | None:
     """Return a refusal reason unless ``path`` has a regular dataset marker file."""
-    marker_path = os.path.join(path, _DATASET_MARKER)
-    try:
-        marker_stat = os.lstat(marker_path)
-    except FileNotFoundError:
-        return f"missing explicit dataset marker '{_DATASET_MARKER}'"
-    except OSError as exc:
-        return f"cannot verify dataset marker '{_DATASET_MARKER}': {exc}"
-
-    if not stat.S_ISREG(marker_stat.st_mode):
-        return f"dataset marker '{_DATASET_MARKER}' must be a regular file"
-    return None
+    for marker_name in (_DATASET_MARKER, _LEGACY_DATASET_MARKER):
+        marker_path = os.path.join(path, marker_name)
+        try:
+            marker_stat = os.lstat(marker_path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"cannot verify dataset marker '{marker_name}': {exc}"
+        if not stat.S_ISREG(marker_stat.st_mode):
+            return f"dataset marker '{marker_name}' must be a regular file"
+        return None
+    return f"missing explicit dataset marker '{_DATASET_MARKER}'"
 
 
 def _approved_dataset_dir(save_dir: str | os.PathLike[str]) -> tuple[str | None, str | None]:
@@ -120,7 +122,13 @@ def initialize_dataset_marker(path: str | os.PathLike[str]) -> str:
     marker_path = os.path.join(resolved, _DATASET_MARKER)
     marker_reason = _marker_reason(resolved)
     if marker_reason is None:
-        return marker_path
+        for marker_name in (_DATASET_MARKER, _LEGACY_DATASET_MARKER):
+            existing = os.path.join(resolved, marker_name)
+            try:
+                if stat.S_ISREG(os.lstat(existing).st_mode):
+                    return existing
+            except FileNotFoundError:
+                continue
     if not marker_reason.startswith("missing explicit dataset marker"):
         raise DatasetSafetyError(f"Refused to mark '{resolved}': {marker_reason}")
 
@@ -131,7 +139,7 @@ def initialize_dataset_marker(path: str | os.PathLike[str]) -> str:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write("ThermoGuard dataset cleanup marker\n")
+            stream.write("로봇 열화상 모니터링 dataset cleanup marker\n")
             stream.flush()
             os.fsync(stream.fileno())
         # os.replace makes the completed marker visible atomically.

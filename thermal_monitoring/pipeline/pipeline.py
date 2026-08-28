@@ -172,7 +172,7 @@ def run_pipeline():
     setup_encoding()
 
     print("=" * 60)
-    print("  Robot Thermal Monitoring - Pipeline")
+    print("  로봇 열화상 모니터링 - Pipeline")
     print(f"  Started  : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"  Workers  : {MAX_WORKERS}")
     print("=" * 60)

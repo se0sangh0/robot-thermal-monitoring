@@ -17,7 +17,7 @@ logger.py - 중앙 로깅 모듈 (Daily Rotating File Logger)
         ...
 
 설정:
-    THERMOGUARD_LOG_DIR 환경변수로 지정 가능 (기본: 프로젝트 루트 logs/)
+    ROBOT_THERMAL_MONITORING_LOG_DIR 환경변수로 지정 가능 (기본: 프로젝트 루트 logs/)
 """
 
 import logging
@@ -34,6 +34,8 @@ _log_dir = "logs"
 _lock = threading.Lock()
 _loggers: dict[str, logging.Logger] = {}
 _initialized = False
+LOG_DIR_ENV_VAR = "ROBOT_THERMAL_MONITORING_LOG_DIR"
+LEGACY_LOG_DIR_ENV_VAR = "THERMOGUARD_LOG_DIR"
 
 
 def _get_log_dir() -> str:
@@ -43,11 +45,13 @@ def _get_log_dir() -> str:
     historic ``load_config()`` here could silently create or overwrite an
     invalid factory config before that gate had a chance to reject it.
     """
-    configured = os.environ.get("THERMOGUARD_LOG_DIR", "").strip()
+    configured = os.environ.get(LOG_DIR_ENV_VAR, "").strip()
+    if not configured:
+        configured = os.environ.get(LEGACY_LOG_DIR_ENV_VAR, "").strip()
     if configured:
         return os.path.expanduser(os.path.expandvars(configured))
     if getattr(sys, "frozen", False):
-        return "/var/log/thermoguard"
+        return "/var/log/robot-thermal-monitoring"
     return str(PROJECT_ROOT / "logs")
 
 

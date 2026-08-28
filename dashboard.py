@@ -19,9 +19,14 @@ def _application_root() -> Path:
 def _prepare_desktop_environment() -> Path:
     root = _application_root()
     os.chdir(root)
-    os.environ.setdefault("THERMOGUARD_CONFIG", str(root / "config.json"))
-    os.environ.setdefault("THERMOGUARD_DASHBOARD_ENV", str(root / ".env"))
-    os.environ.setdefault("THERMOGUARD_LOG_DIR", str(root / "logs"))
+    runtime_paths = (
+        ("ROBOT_THERMAL_MONITORING_CONFIG", "THERMOGUARD_CONFIG", root / "config.json"),
+        ("ROBOT_THERMAL_MONITORING_DASHBOARD_ENV", "THERMOGUARD_DASHBOARD_ENV", root / ".env"),
+        ("ROBOT_THERMAL_MONITORING_LOG_DIR", "THERMOGUARD_LOG_DIR", root / "logs"),
+    )
+    for canonical, legacy, path in runtime_paths:
+        if canonical not in os.environ and legacy not in os.environ:
+            os.environ[canonical] = str(path)
     return root
 
 
@@ -39,14 +44,16 @@ def _report_startup_error(root: Path, error: BaseException) -> None:
             pass
 
     message = (
-        "ThermoGuard를 시작하지 못했습니다.\n\n"
+        "로봇 열화상 모니터링을 시작하지 못했습니다.\n\n"
         f"{type(error).__name__}: {error}\n\n"
         f"상세 오류: {log_path}"
     )
     try:
         import ctypes
 
-        ctypes.windll.user32.MessageBoxW(None, message, "ThermoGuard 실행 오류", 0x10)
+        ctypes.windll.user32.MessageBoxW(
+            None, message, "로봇 열화상 모니터링 실행 오류", 0x10
+        )
     except Exception:
         print(message, file=sys.stderr)
 

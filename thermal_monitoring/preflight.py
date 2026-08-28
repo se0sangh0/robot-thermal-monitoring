@@ -1,4 +1,4 @@
-"""Read-only production-readiness checks for a ThermoGuard factory install.
+"""Read-only production-readiness checks for a 로봇 열화상 모니터링 factory install.
 
 Run this before a commissioning window and again after any config/dependency
 change.  It deliberately never creates configuration, dataset, markers, or
@@ -36,6 +36,17 @@ from .runtime_lock import inspect_default_lock_provisioning
 EXIT_OK = 0
 EXIT_WARNING = 1
 EXIT_ERROR = 2
+
+LOG_DIR_ENV_VAR = "ROBOT_THERMAL_MONITORING_LOG_DIR"
+LEGACY_LOG_DIR_ENV_VAR = "THERMOGUARD_LOG_DIR"
+DASHBOARD_ENV_VAR = "ROBOT_THERMAL_MONITORING_DASHBOARD_ENV"
+LEGACY_DASHBOARD_ENV_VAR = "THERMOGUARD_DASHBOARD_ENV"
+
+
+def _environment_value(canonical: str, legacy: str) -> str:
+    """Read a renamed setting while accepting one release of legacy config."""
+
+    return os.environ.get(canonical, "").strip() or os.environ.get(legacy, "").strip()
 
 
 @dataclass(frozen=True)
@@ -244,7 +255,7 @@ def _check_atomic_replace_parent(name: str, path: Path) -> Check:
 def _check_dashboard_runtime_paths() -> list[Check]:
     """Verify launcher-provided writable paths without creating anything."""
 
-    configured_log_dir = os.environ.get("THERMOGUARD_LOG_DIR", "").strip()
+    configured_log_dir = _environment_value(LOG_DIR_ENV_VAR, LEGACY_LOG_DIR_ENV_VAR)
     log_dir = (
         Path(os.path.expanduser(os.path.expandvars(configured_log_dir)))
         if configured_log_dir
@@ -259,13 +270,14 @@ def _check_dashboard_runtime_paths() -> list[Check]:
         )
     ]
 
-    configured_env = os.environ.get("THERMOGUARD_DASHBOARD_ENV", "").strip()
+    configured_env = _environment_value(DASHBOARD_ENV_VAR, LEGACY_DASHBOARD_ENV_VAR)
     if not configured_env:
         checks.append(
             Check(
                 "dashboard:environment-file",
                 "warning",
-                "not set; factory launcher must provide THERMOGUARD_DASHBOARD_ENV",
+                "not set; factory launcher must provide "
+                "ROBOT_THERMAL_MONITORING_DASHBOARD_ENV",
             )
         )
         return checks
@@ -385,7 +397,9 @@ def _print_human(checks: Iterable[Check]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ThermoGuard read-only factory preflight")
+    parser = argparse.ArgumentParser(
+        description="로봇 열화상 모니터링 read-only factory preflight"
+    )
     parser.add_argument("--config", help="approved config.json path")
     parser.add_argument(
         "--online",

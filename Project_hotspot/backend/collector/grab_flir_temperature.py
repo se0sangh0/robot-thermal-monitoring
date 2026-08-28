@@ -13,7 +13,7 @@ import sys
 def main() -> int:
     print(
         "grab_flir_temperature.py is retired. Run `python dashboard.py` from "
-        "the ThermoGuard project root instead.",
+        "the 로봇 열화상 모니터링 project root instead.",
         file=sys.stderr,
     )
     return 2

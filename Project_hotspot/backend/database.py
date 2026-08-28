@@ -6,7 +6,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
 
-BACKEND_ENV_VAR = "THERMOGUARD_BACKEND_ENV"
+BACKEND_ENV_VAR = "ROBOT_THERMAL_MONITORING_BACKEND_ENV"
+LEGACY_BACKEND_ENV_VAR = "THERMOGUARD_BACKEND_ENV"
 _DATABASE_ENV_KEYS = (
     "DB_HOST",
     "DB_PORT",
@@ -20,6 +21,8 @@ def _backend_env_path() -> Path:
     """Avoid accidentally loading the dashboard's release-level .env file."""
 
     configured = os.environ.get(BACKEND_ENV_VAR, "").strip()
+    if not configured:
+        configured = os.environ.get(LEGACY_BACKEND_ENV_VAR, "").strip()
     if configured:
         return Path(os.path.expandvars(os.path.expanduser(configured))).resolve(
             strict=False
@@ -30,7 +33,7 @@ def _backend_env_path() -> Path:
 def _load_backend_environment() -> None:
     """Load dotenv values only when PID 1 has not supplied a complete set.
 
-    The factory unit keeps ``/etc/thermoguard/hotspot-backend.env`` root-only.
+    The factory unit keeps ``/etc/robot-thermal-monitoring/backend.env`` root-only.
     systemd reads that file before dropping privileges and passes all five DB
     variables to the service account.  Trying to open the same protected file
     again from Python would fail with ``PermissionError`` even though the

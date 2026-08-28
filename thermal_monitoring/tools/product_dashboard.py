@@ -51,7 +51,7 @@ from ..config import (
     validate_config,
 )
 from ..logger import get_logger
-from ..runtime_lock import dashboard_runtime_scope
+from ..runtime_lock import DashboardInstanceLock, dashboard_runtime_scope
 from .telegram_dispatcher import TelegramDispatcher
 
 _file_log = get_logger("tools.dashboard")
@@ -128,10 +128,13 @@ class ProductDashboard:
         self.root.minsize(1180, 760)
         self.root.configure(bg=COLORS["bg"])
 
-        # This installation is used for supervised data collection.  Preserve
-        # the historical permissive loader so the current site config can open
-        # the GUI even when it does not satisfy factory commissioning policy.
-        self.cfg = load_config(force_reload=True)
+        # Portable/development data collection keeps the permissive first-run
+        # loader. An approved factory release re-validates the exact config
+        # after preflight and before creating any camera-owning objects.
+        self.cfg = load_config(
+            force_reload=True,
+            strict=factory_mode_enabled(),
+        )
         self.lifecycle = "running"  # running -> closing -> closed
         self.monitoring = False
         self.capture_paused_by_user = False
@@ -3328,6 +3331,9 @@ class SettingsDialog:
                 # DB 스키마의 factory → line → robot → camera 외래키 연결은
                 # 측정·알림 저장에 필요하다. 사용자가 입력하거나 화면에서 보는
                 # 항목은 제거하고, 기존 값 또는 내부 기본값으로만 유지한다.
+                # This fallback is a persistent database identity from older
+                # installations, not a user-facing product label. Changing it
+                # during a rebrand could create a duplicate factory hierarchy.
                 factory_name = identity.factory_name.strip() or "ThermoGuard"
                 line_name = identity.line_name.strip() or "기본 라인"
                 robot_name = identity.robot_name.strip() or identity.robot_id
@@ -3494,11 +3500,9 @@ class SettingsDialog:
         return result
 
 
-def main() -> int:
-    """Run the supervised data-collection dashboard without factory gates."""
-    # Keep the runtime scope solely so CaptureSession can identify this as the
-    # supported dashboard path when THERMOGUARD_FACTORY_MODE happens to remain
-    # set.  It does not acquire or require a host lock.
+def _run_dashboard_loop() -> int:
+    """Create Tk only after the caller has established required host policy."""
+
     with dashboard_runtime_scope():
         root = tk.Tk()
         app = ProductDashboard(root)
@@ -3509,6 +3513,15 @@ def main() -> int:
             if getattr(app, "lifecycle", "closed") == "running":
                 app.on_close()
     return 0
+
+
+def main() -> int:
+    """Run the dashboard, holding the provisioned host lock in factory mode."""
+
+    if factory_mode_enabled():
+        with DashboardInstanceLock():
+            return _run_dashboard_loop()
+    return _run_dashboard_loop()
 
 
 if __name__ == "__main__":

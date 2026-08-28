@@ -1,4 +1,4 @@
-# thermal_monitoring — Robot Thermal Monitoring System
+# thermal_monitoring — 로봇 열화상 모니터링
 from .config import load_config, save_config, AppConfig
 from ._encoding import setup_encoding
 from .logger import get_logger

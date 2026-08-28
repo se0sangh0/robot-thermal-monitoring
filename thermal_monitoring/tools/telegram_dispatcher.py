@@ -307,7 +307,7 @@ class TelegramDispatcher:
             delivery_attempted = False
             if overlay is not None:
                 tmp_path = os.path.join(
-                    tempfile.gettempdir(), f"thermoguard_alarm_{base}.jpg"
+                    tempfile.gettempdir(), f"robot_thermal_monitoring_alarm_{base}.jpg"
                 )
                 try:
                     if cv2.imwrite(tmp_path, overlay):

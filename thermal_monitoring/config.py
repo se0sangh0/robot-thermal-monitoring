@@ -1,7 +1,7 @@
 """Unified configuration loading, validation, and durable persistence.
 
 Development uses ``config.json`` from the repository root by default.  A
-factory launcher sets ``THERMOGUARD_CONFIG`` to an explicitly managed
+factory launcher sets ``ROBOT_THERMAL_MONITORING_CONFIG`` to an explicitly managed
 configuration file outside the checkout.
 
 ``load_config()`` intentionally remains backwards compatible: it can migrate
@@ -43,15 +43,21 @@ def _project_root() -> Path:
 
 
 PROJECT_ROOT = _project_root()
-CONFIG_ENV_VAR = "THERMOGUARD_CONFIG"
-FACTORY_MODE_ENV_VAR = "THERMOGUARD_FACTORY_MODE"
-FROZEN_STATE_ROOT = Path("/var/lib/thermoguard")
+CONFIG_ENV_VAR = "ROBOT_THERMAL_MONITORING_CONFIG"
+LEGACY_CONFIG_ENV_VAR = "THERMOGUARD_CONFIG"
+FACTORY_MODE_ENV_VAR = "ROBOT_THERMAL_MONITORING_FACTORY_MODE"
+LEGACY_FACTORY_MODE_ENV_VAR = "THERMOGUARD_FACTORY_MODE"
+FROZEN_STATE_ROOT = Path("/var/lib/robot-thermal-monitoring")
 # A commissioned release is installed below this root.  Detecting the location
 # in addition to the launcher environment prevents a direct ``python
 # dashboard.py`` invocation from disabling factory path policy by unsetting an
 # environment variable.
-FACTORY_INSTALL_ROOT = Path("/opt/thermoguard")
-FACTORY_CONFIG_PATH = Path("/var/lib/thermoguard/config.json")
+FACTORY_INSTALL_ROOT = Path("/opt/robot-thermal-monitoring")
+FACTORY_CONFIG_PATH = FROZEN_STATE_ROOT / "config.json"
+# Existing installations remain readable during an in-place upgrade. New
+# launchers and packages always use the canonical paths above.
+LEGACY_FACTORY_INSTALL_ROOT = Path("/opt/thermoguard")
+LEGACY_FACTORY_CONFIG_PATH = Path("/var/lib/thermoguard/config.json")
 # Keep this public string constant for callers that imported it previously.
 CONFIG_PATH = str(
     FROZEN_STATE_ROOT / "config.json"
@@ -206,6 +212,8 @@ def _raw_config_path(
     if config_path is None:
         override = os.environ.get(CONFIG_ENV_VAR, "").strip()
         if not override:
+            override = os.environ.get(LEGACY_CONFIG_ENV_VAR, "").strip()
+        if not override:
             return Path(CONFIG_PATH)
         expanded = os.path.expandvars(os.path.expanduser(override))
     else:
@@ -216,8 +224,8 @@ def _raw_config_path(
 def default_config_path() -> Path:
     """Return the configured config path without performing I/O.
 
-    A relative ``THERMOGUARD_CONFIG`` remains relative to the caller's current
-    directory, which makes command-line overrides predictable.  The normal
+    A relative ``ROBOT_THERMAL_MONITORING_CONFIG`` remains relative to the
+    caller's current directory, which makes command-line overrides predictable. The normal
     default is always anchored to the repository instead of the launch CWD.
     """
 
@@ -571,28 +579,54 @@ def _configured_path(value: object, name: str) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(raw_path)))
 
 
-def _is_installed_factory_release() -> bool:
-    """Return whether this source tree is running from the fixed factory root."""
+def _installed_factory_config_path() -> Path | None:
+    """Return the one approved config path for the active install root.
+
+    The canonical and legacy release roots deliberately map to different
+    persistent files.  Accepting both files for either release could make a
+    stale pre-rename configuration authoritative after an upgrade. Portable
+    bundles below either root are user-scoped packages, not commissioned
+    factory releases, and are excluded before the root checks.
+    """
 
     try:
-        return PROJECT_ROOT.resolve().is_relative_to(FACTORY_INSTALL_ROOT.resolve())
+        release_root = PROJECT_ROOT.resolve()
+        canonical_root = FACTORY_INSTALL_ROOT.resolve()
+        legacy_root = LEGACY_FACTORY_INSTALL_ROOT.resolve()
+        canonical_portable = (FACTORY_INSTALL_ROOT / "portable").resolve()
+        legacy_portable = (LEGACY_FACTORY_INSTALL_ROOT / "portable").resolve()
+        if release_root.is_relative_to(canonical_portable):
+            return None
+        if release_root.is_relative_to(legacy_portable):
+            return None
+        if release_root.is_relative_to(canonical_root):
+            return FACTORY_CONFIG_PATH.resolve(strict=False)
+        if release_root.is_relative_to(legacy_root):
+            return LEGACY_FACTORY_CONFIG_PATH.resolve(strict=False)
     except OSError:
-        return False
+        return None
+    return None
+
+
+def _is_installed_factory_release() -> bool:
+    """Return whether this source tree is running from a fixed factory root."""
+
+    return _installed_factory_config_path() is not None
 
 
 def factory_mode_enabled() -> bool:
     """Whether factory path policy is required for this process.
 
     The launcher enables this policy explicitly, while a source tree installed
-    below ``/opt/thermoguard`` enforces it even if a caller invokes the Python
+    below ``/opt/robot-thermal-monitoring`` enforces it even if a caller invokes the Python
     entry point directly.  Development checkouts keep their normal behaviour
     unless the flag is deliberately set for a test or dry run.
     """
 
-    return (
-        _is_installed_factory_release()
-        or os.environ.get(FACTORY_MODE_ENV_VAR, "").strip() == "1"
-    )
+    configured = os.environ.get(FACTORY_MODE_ENV_VAR)
+    if configured is None:
+        configured = os.environ.get(LEGACY_FACTORY_MODE_ENV_VAR, "")
+    return _is_installed_factory_release() or configured.strip() == "1"
 
 
 def bounded_backend_timeout(value: object) -> float:
@@ -608,7 +642,7 @@ def _validate_factory_writable_paths(cfg: AppConfig) -> None:
     """Keep factory-generated data out of the immutable release directory.
 
     The production launcher is intentionally fixed and exports
-    ``THERMOGUARD_FACTORY_MODE=1``.  Relative output paths in that mode would
+    ``ROBOT_THERMAL_MONITORING_FACTORY_MODE=1``. Relative output paths in that mode would
     otherwise resolve below the release checkout and make a release mutable or
     fail later during capture/calibration.  Development keeps relative paths
     for convenience, so this guard is scoped to the launcher contract.
@@ -869,18 +903,20 @@ def load_config(
     requested_path = _raw_config_path(config_path)
     resolved_path = _resolve_config_path(config_path)
 
-    # A release below /opt/thermoguard is an installed factory deployment.
+    # A release below a canonical or legacy /opt root is an installed factory
+    # deployment.
     # Its reviewed site policy must come from the fixed persistent path, not a
     # caller-controlled config override.  The restriction is strict-load only
     # so legacy migration behaviour remains available to development helpers.
+    approved_factory_path = _installed_factory_config_path()
     if (
         strict
-        and _is_installed_factory_release()
-        and resolved_path != FACTORY_CONFIG_PATH.resolve(strict=False)
+        and approved_factory_path is not None
+        and resolved_path != approved_factory_path
     ):
         raise ConfigValidationError(
             "Installed factory releases must use the approved configuration "
-            f"path: {FACTORY_CONFIG_PATH}"
+            f"path: {approved_factory_path}"
         )
 
     if (

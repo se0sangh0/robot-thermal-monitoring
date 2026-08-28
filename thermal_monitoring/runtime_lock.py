@@ -28,6 +28,11 @@ except ImportError:  # pragma: no cover - exercised only on unsupported hosts
 # one host.  The factory tmpfiles rule creates both this file and its parent as
 # root-owned objects before any dashboard starts.  The dashboard only opens
 # this specific file; it never gets permission to replace it with a new lock.
+#
+# Keep this pre-rename path as a host-level compatibility ABI for the first
+# renamed release. Canonical-root and legacy-root processes running this
+# compatibility code must contend for the *same* inode; choosing a lock by
+# whichever parent directory exists can split camera ownership.
 DEFAULT_LOCK_PATH = Path("/run/thermoguard/dashboard.lock")
 
 
@@ -44,7 +49,7 @@ class DashboardRuntimeAuthorizationError(RuntimeError):
 
 
 _dashboard_runtime_scope: ContextVar[bool] = ContextVar(
-    "thermoguard_dashboard_runtime_scope",
+    "robot_thermal_monitoring_dashboard_runtime_scope",
     default=False,
 )
 
@@ -136,7 +141,7 @@ class DashboardInstanceLock:
             return
         if fcntl is None:  # pragma: no cover - factory deployment is Linux
             raise DashboardLockConfigurationError(
-                "ThermoGuard dashboard lock requires Linux flock support."
+                "로봇 열화상 모니터링 dashboard lock requires Linux flock support."
             )
 
         factory_lock = self.path == DEFAULT_LOCK_PATH
@@ -145,14 +150,14 @@ class DashboardInstanceLock:
             provisioning_problem = inspect_default_lock_provisioning()
             if provisioning_problem:
                 raise DashboardLockConfigurationError(
-                    "ThermoGuard dashboard lock is unsafe or unprovisioned: "
+                    "로봇 열화상 모니터링 dashboard lock is unsafe or unprovisioned: "
                     f"{provisioning_problem}. Install "
-                    "deployment/tmpfiles.d/thermoguard.conf before starting the dashboard."
+                    "deployment/tmpfiles.d/robot-thermal-monitoring.conf before starting the dashboard."
                 )
         if parent.is_symlink() or not parent.is_dir():
             raise DashboardLockConfigurationError(
-                "ThermoGuard dashboard lock directory is not provisioned: "
-                f"{parent}. Install deployment/tmpfiles.d/thermoguard.conf "
+                "로봇 열화상 모니터링 dashboard lock directory is not provisioned: "
+                f"{parent}. Install deployment/tmpfiles.d/robot-thermal-monitoring.conf "
                 "before starting the dashboard."
             )
         # The factory lock is a root-provisioned, read-only-to-dashboard file.
@@ -170,21 +175,21 @@ class DashboardInstanceLock:
             fd = os.open(self.path, flags, 0o660)
         except OSError as exc:
             raise DashboardLockConfigurationError(
-                "Cannot open the root-provisioned ThermoGuard dashboard lock. "
-                "Verify deployment/tmpfiles.d/thermoguard.conf and the "
+                "Cannot open the root-provisioned 로봇 열화상 모니터링 dashboard lock. "
+                "Verify deployment/tmpfiles.d/robot-thermal-monitoring.conf and the "
                 f"dashboard account's read access to {self.path}."
             ) from exc
         try:
             file_stat = os.fstat(fd)
             if not stat.S_ISREG(file_stat.st_mode):
                 raise DashboardLockConfigurationError(
-                    f"ThermoGuard dashboard lock is not a regular file: {self.path}"
+                    f"로봇 열화상 모니터링 dashboard lock is not a regular file: {self.path}"
                 )
             if factory_lock:
                 file_mode = stat.S_IMODE(file_stat.st_mode)
                 if file_stat.st_uid != 0 or file_mode & (stat.S_IWGRP | stat.S_IWOTH):
                     raise DashboardLockConfigurationError(
-                        "ThermoGuard dashboard lock must be root-owned and not "
+                        "로봇 열화상 모니터링 dashboard lock must be root-owned and not "
                         "writable by group or others"
                     )
             elif file_stat.st_uid == os.getuid():
@@ -195,7 +200,7 @@ class DashboardInstanceLock:
             os.close(fd)
             suffix = f" (current owner: {owner})" if owner else ""
             raise DashboardAlreadyRunningError(
-                "ThermoGuard dashboard is already running on this host. "
+                "로봇 열화상 모니터링 dashboard is already running on this host. "
                 "Do not start a second instance; use the existing dashboard window."
                 f"{suffix}"
             ) from exc
