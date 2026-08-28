@@ -1,0 +1,145 @@
+name: Build Ubuntu 22.04 packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Debian-compatible package version
+        required: true
+        default: 1.0.0
+  push:
+    branches:
+      - main
+      - setup_version
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Reject tracked runtime secrets and state
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden=$(git ls-files | grep -E '(^|/)(.*\.env|config\.json|thermal_to_rgb\.npy|thermal_dataset/|.*\.(key|p12))$' || true)
+          if [[ -n "$forbidden" ]]; then
+            printf 'Forbidden tracked runtime files:\n%s\n' "$forbidden" >&2
+            exit 1
+          fi
+          private_keys=$(git grep -IlE 'BEGIN ([A-Z0-9]+ )?PRIVATE KEY' -- '*.pem' || true)
+          if [[ -n "$private_keys" ]]; then
+            printf 'Tracked private-key material:\n%s\n' "$private_keys" >&2
+            exit 1
+          fi
+
+      - name: Verify Linux file line endings
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          roots = [Path("deployment"), Path("packaging"), Path(".github")]
+          checked = []
+          for root in roots:
+              for path in root.rglob("*"):
+                  if path.is_file() and path.suffix in {"", ".sh", ".yml", ".yaml", ".service", ".conf"}:
+                      checked.append(path)
+                      if b"\r\n" in path.read_bytes():
+                          raise SystemExit(f"CRLF is not allowed in Linux/CI file: {path}")
+          print(f"LF check passed for {len(checked)} files")
+          PY
+
+      - name: Install build and smoke-test system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            python3-venv python3-tk xvfb xauth file dpkg-dev \
+            libgl1 libglib2.0-0 libx11-6 libxext6 libxrender1 \
+            libsm6 libice6 libimage-exiftool-perl
+
+      - name: Create Python 3.10 build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version'
+          python3 -m venv .venv-linux
+          .venv-linux/bin/python -m pip install --upgrade pip
+          .venv-linux/bin/python -m pip install \
+            -r requirements/factory-runtime.in \
+            pyinstaller==6.16.0
+          .venv-linux/bin/python -m pip check
+
+      - name: Verify Python imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          .venv-linux/bin/python - <<'PY'
+          import platform
+          import tkinter
+          import cv2
+          import numpy
+          import PIL
+          import requests
+
+          print(platform.platform())
+          print(platform.machine())
+          print("numpy", numpy.__version__)
+          print("opencv", cv2.__version__)
+          PY
+
+      - name: Build tar and deb packages
+        shell: bash
+        env:
+          PACKAGE_VERSION: ${{ inputs.version || format('1.0.{0}', github.run_number) }}
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/.venv-linux/bin:$PATH"
+          bash packaging/linux/build.sh "$PACKAGE_VERSION"
+
+      - name: Run virtual-display GUI smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/.venv-linux/bin:$PATH"
+          bash packaging/linux/smoke-test.sh \
+            "$GITHUB_WORKSPACE/.packaging-build/${{ matrix.arch }}/dist/ThermoGuard" \
+            "${{ matrix.arch }}"
+
+      - name: Inspect Debian package
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(find dist-packaging -maxdepth 1 -name "*_${{ matrix.arch }}.deb" -print -quit)
+          test -n "$deb"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          grep -F "Architecture: ${{ matrix.arch }}" <(dpkg-deb --field "$deb")
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: thermoguard-ubuntu22-${{ matrix.arch }}
+          path: |
+            dist-packaging/*${{ matrix.arch }}*.deb
+            dist-packaging/*${{ matrix.arch }}*.tar.gz
+            dist-packaging/SHA256SUMS-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 30

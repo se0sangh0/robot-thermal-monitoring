@@ -5,10 +5,9 @@ a = Analysis(
     ['dashboard.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('config.json', '.'),
-        ('thermal_to_rgb.npy', '.'),
-    ],
+    # Site configuration, credentials, calibration, logs, and captured data
+    # are runtime state.  They must never be embedded in a distributable.
+    datas=[],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -1,22 +1,32 @@
 .vscode/
-thermal_dataset/
-thermal_to_rgb.npy
-logs/
-__pycache__/
 .obsidian/
-*.pyc
-*.bak
-.env
-config.json
-/docs
 .commandcode/
 .DS_Store
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+Project_hotspot/backend/venv/
+
+# Runtime state and site-specific/private configuration
+*.env
+.env.*
+!.env.example
+config.json
+thermal_to_rgb.npy
+thermal_dataset/
+logs/
+*.bak
+
+# Local tooling and generated artifacts
 AGENTS.md
 .packaging-build/
 dist-packaging/
-tests/
-.pytest_cache/
-config.example.json
-packaging/
-dist-packaging/
-Project_hotspot/backend/venv/
+build/
+dist/
+
+# Historical local-only material
+/docs/

@@ -358,24 +358,26 @@ SELECT * FROM notification_deliveries ORDER BY delivery_id DESC LIMIT 30;
 `notification_deliveries`에는 `created_at` 컬럼이 없으므로 정렬에는
 `delivery_id`를 사용합니다.
 
+## Ubuntu 22.04 패키지
+
+GitHub Actions는 같은 소스에서 두 개의 독립된 Linux 패키지를 생성합니다.
+
+- Ubuntu 22.04 `amd64`
+- JetPack 6 / Ubuntu 22.04 `arm64`
+
+각 빌드는 PyInstaller onedir tarball, portable `.deb`, SHA-256 목록을 산출합니다.
+CI는 ELF 아키텍처, Python 런타임 import, Xvfb 가상 화면에서 15초 실행 유지,
+기본 `config.json` 자동 생성 및 비밀·현장 파일 미포함 여부를 검사합니다.
+
+자세한 사용 범위와 실제 장비에서 별도로 검증할 항목은
+[`packaging/linux/README.md`](packaging/linux/README.md)를 참고합니다.
+
 ## 테스트
 
-전체 테스트:
-
-```bash
-python -m pytest -q \
-  --deselect tests/test_overlay.py::OverlayIntegrationTests::test_latest_dataset_overlay
-```
-
-의존성을 별도 설치하지 않는 `uv` 실행 예:
-
-```bash
-uv run --with-requirements requirements.txt --with pytest python -m pytest -q \
-  --deselect tests/test_overlay.py::OverlayIntegrationTests::test_latest_dataset_overlay
-```
-
-현장 전환 기록에는 해당 승인 릴리스에서 나온 실제 test 결과와 실행 환경을 남깁니다.
-과거의 고정 pass 개수로 새 릴리스를 판정하지 않습니다.
+현재 배포 브랜치에는 과거 회귀 테스트 디렉터리가 포함되어 있지 않습니다. Linux
+패키지는 [GitHub Actions workflow](.github/workflows/build-linux.yml)의 정적 검사와
+Xvfb GUI smoke test로 기본 실행 여부를 검사합니다. 카메라, Jetson 화면, ExifTool,
+MariaDB 및 장시간 수집은 실제 장비에서 별도 승인해야 합니다.
 
 ## 관련 문서
 

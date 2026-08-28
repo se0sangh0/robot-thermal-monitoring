@@ -1006,7 +1006,11 @@ def _save_config_atomic(
             # Configuration is operationally sensitive (camera endpoint,
             # thresholds, dataset path and DB IDs).  Always harden it instead
             # of inheriting a loose umask or an old group-writable mode.
-            os.fchmod(config_file.fileno(), 0o600)
+            # POSIX can enforce the complete private mode on the open file.
+            # Windows has no os.fchmod; the file still inherits the current
+            # user's ACL and must not make first-run config creation fail.
+            if hasattr(os, "fchmod"):
+                os.fchmod(config_file.fileno(), 0o600)
             json.dump(asdict(cfg), config_file, indent=2, ensure_ascii=False, allow_nan=False)
             config_file.write("\n")
             config_file.flush()

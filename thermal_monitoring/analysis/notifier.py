@@ -141,7 +141,7 @@ def _update_dotenv(
         if (
             dotenv_path.is_symlink()
             or not stat.S_ISREG(file_stat.st_mode)
-            or file_stat.st_uid != os.getuid()
+            or (hasattr(os, "getuid") and file_stat.st_uid != os.getuid())
             or not os.access(dotenv_path, os.W_OK)
         ):
             raise RuntimeError(
@@ -183,7 +183,9 @@ def _update_dotenv(
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as env_file:
-            os.fchmod(env_file.fileno(), 0o600)
+            # Windows relies on the user's ACL and does not expose fchmod.
+            if hasattr(os, "fchmod"):
+                os.fchmod(env_file.fileno(), 0o600)
             env_file.write(
                 "\n".join(updated_lines).rstrip()
                 + ("\n" if updated_lines else "")
