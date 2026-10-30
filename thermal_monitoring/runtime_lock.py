@@ -3,16 +3,20 @@
 The dashboard owns a camera, its dataset directory, and the alert path.  A
 PID file alone is not safe here: it can be left behind after a crash.  The
 advisory ``flock`` below is held by the process itself and is released by the
-kernel when that process exits.
+kernel when that process exits.  Windows development PCs have no ``flock``, so
+they lock the first byte of the same kind of file with ``msvcrt.locking``; that
+lock also belongs to the open handle and ends with the process.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import errno
 import json
 import os
 import stat
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -21,6 +25,11 @@ try:  # The factory target is Linux.  Keep the import error explicit elsewhere.
     import fcntl
 except ImportError:  # pragma: no cover - exercised only on unsupported hosts
     fcntl = None
+
+try:  # Windows development PCs lock a byte range instead of using flock.
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 
 # This is intentionally *not* XDG_RUNTIME_DIR: that directory is per user and
@@ -85,6 +94,44 @@ def default_lock_path() -> Path:
     return DEFAULT_LOCK_PATH
 
 
+def development_lock_path() -> Path:
+    """Return the per-account lock used by a development checkout.
+
+    Development PCs have no root-provisioned ``/run/thermoguard``.  They still
+    allow only one dashboard per operating-system account, using a lock file
+    in that account's temp directory.  Factory mode never uses this path.
+    """
+
+    name = "thermoguard-dashboard.lock"
+    if hasattr(os, "getuid"):
+        name = f"thermoguard-dashboard-{os.getuid()}.lock"
+    return Path(tempfile.gettempdir()) / name
+
+
+def _lock_nonblocking(fd: int) -> None:
+    """Take an exclusive lock on *fd*; raise BlockingIOError when it is held."""
+
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    # Same approach as py-filelock's msvcrt lock: one byte at offset 0.
+    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        if exc.errno == errno.EACCES:
+            raise BlockingIOError(exc.errno, str(exc)) from exc
+        raise
+
+
+def _unlock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 def inspect_default_lock_provisioning() -> str | None:
     """Return a provisioning problem, or ``None`` when the factory lock is safe.
 
@@ -134,9 +181,9 @@ class DashboardInstanceLock:
     def acquire(self) -> None:
         if self._fd is not None:
             return
-        if fcntl is None:  # pragma: no cover - factory deployment is Linux
+        if fcntl is None and msvcrt is None:  # pragma: no cover
             raise DashboardLockConfigurationError(
-                "ThermoGuard dashboard lock requires Linux flock support."
+                "ThermoGuard dashboard lock requires flock or msvcrt locking support."
             )
 
         factory_lock = self.path == DEFAULT_LOCK_PATH
@@ -187,9 +234,9 @@ class DashboardInstanceLock:
                         "ThermoGuard dashboard lock must be root-owned and not "
                         "writable by group or others"
                     )
-            elif file_stat.st_uid == os.getuid():
+            elif hasattr(os, "getuid") and file_stat.st_uid == os.getuid():
                 os.fchmod(fd, 0o660)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_nonblocking(fd)
         except BlockingIOError as exc:
             owner = self._read_owner(fd)
             os.close(fd)
@@ -237,8 +284,7 @@ class DashboardInstanceLock:
         if fd is None:
             return
         try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            _unlock(fd)
         finally:
             os.close(fd)
 

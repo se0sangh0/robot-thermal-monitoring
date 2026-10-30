@@ -9,7 +9,9 @@ from thermal_monitoring.analysis import roi
 from thermal_monitoring.analysis.threshold import Status
 from thermal_monitoring.tools import (
     asset_api_client,
+    dashboard_api_client,
     product_dashboard,
+    settings_dialog,
     threshold_api_client,
 )
 from thermal_monitoring.tools.product_dashboard import ProductDashboard, SettingsDialog
@@ -142,7 +144,7 @@ def test_dashboard_does_not_probe_camera_outside_running_capture(monkeypatch):
     dashboard._resume_after_connection_check = False
     dashboard.metrics = SimpleNamespace(connection_attempts=0)
     monkeypatch.setattr(
-        product_dashboard.requests,
+        dashboard_api_client.requests,
         "get",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("running CaptureSession must own camera HTTP")
@@ -590,7 +592,7 @@ def test_settings_bootstrap_requires_explicit_confirmation_and_persists_ids(
     saved = []
     confirmations = []
     sequence = []
-    monkeypatch.setattr(product_dashboard, "factory_mode_enabled", lambda: True)
+    monkeypatch.setattr(settings_dialog, "factory_mode_enabled", lambda: True)
     monkeypatch.setattr(
         product_dashboard.messagebox,
         "askyesno",
@@ -611,7 +613,7 @@ def test_settings_bootstrap_requires_explicit_confirmation_and_persists_ids(
         lambda **kwargs: sequence.append("threshold"),
     )
     monkeypatch.setattr(
-        product_dashboard,
+        settings_dialog,
         "save_collection_config",
         lambda candidate: sequence.append("save") or saved.append(candidate),
     )
@@ -635,7 +637,7 @@ def test_factory_settings_save_requires_quiescent_capture_before_db_changes(
     dialog.d.monitoring = True
     dialog.d.capture = object()
     errors = []
-    monkeypatch.setattr(product_dashboard, "factory_mode_enabled", lambda: True)
+    monkeypatch.setattr(settings_dialog, "factory_mode_enabled", lambda: True)
     monkeypatch.setattr(
         product_dashboard.messagebox,
         "showerror",
@@ -649,7 +651,7 @@ def test_factory_settings_save_requires_quiescent_capture_before_db_changes(
         ),
     )
     monkeypatch.setattr(
-        product_dashboard,
+        settings_dialog,
         "save_collection_config",
         lambda *_args: (_ for _ in ()).throw(
             AssertionError("capture must stop before local persistence")
@@ -667,14 +669,14 @@ def test_factory_settings_save_waits_for_pending_gige_cleanup(tmp_path, monkeypa
     dialog = _settings_save_dialog(tmp_path, cfg)
     dialog.d._stopping_gige_reader = object()
     errors = []
-    monkeypatch.setattr(product_dashboard, "factory_mode_enabled", lambda: True)
+    monkeypatch.setattr(settings_dialog, "factory_mode_enabled", lambda: True)
     monkeypatch.setattr(
         product_dashboard.messagebox,
         "showerror",
         lambda *args, **_kwargs: errors.append(args),
     )
     monkeypatch.setattr(
-        product_dashboard,
+        settings_dialog,
         "save_collection_config",
         lambda *_args: (_ for _ in ()).throw(
             AssertionError("pending GigE cleanup must block settings save")
@@ -692,7 +694,7 @@ def test_factory_roi_change_requires_quiescent_capture(tmp_path, monkeypatch):
     dialog = _settings_save_dialog(tmp_path, cfg)
     dialog.d.monitoring = True
     errors = []
-    monkeypatch.setattr(product_dashboard, "factory_mode_enabled", lambda: True)
+    monkeypatch.setattr(settings_dialog, "factory_mode_enabled", lambda: True)
     monkeypatch.setattr(
         product_dashboard.messagebox,
         "showerror",
@@ -734,7 +736,7 @@ def test_settings_threshold_failure_keeps_prior_runtime_config(tmp_path, monkeyp
         ),
     )
     monkeypatch.setattr(
-        product_dashboard,
+        settings_dialog,
         "save_collection_config",
         lambda *_args: (_ for _ in ()).throw(AssertionError("must not save before threshold sync")),
     )
@@ -764,7 +766,7 @@ def test_settings_rejects_invalid_threshold_order_before_backend_or_local_write(
     dialog.warning = SimpleNamespace(get=lambda: "25")
     dialog.critical = SimpleNamespace(get=lambda: "20")
     errors = []
-    monkeypatch.setattr(product_dashboard, "factory_mode_enabled", lambda: True)
+    monkeypatch.setattr(settings_dialog, "factory_mode_enabled", lambda: True)
     monkeypatch.setattr(
         product_dashboard.messagebox,
         "showerror",
@@ -778,7 +780,7 @@ def test_settings_rejects_invalid_threshold_order_before_backend_or_local_write(
         ),
     )
     monkeypatch.setattr(
-        product_dashboard,
+        settings_dialog,
         "save_collection_config",
         lambda *_args: (_ for _ in ()).throw(
             AssertionError("invalid thresholds must not be persisted")

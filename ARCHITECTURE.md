@@ -418,7 +418,7 @@ run_calibration(thermal_path, rgb_path)
             print 경고 → input() 대기
 ```
 
-product_dashboard.py의 `open_calibration()`은 호출 전에
+settings_dialog.py의 `SettingsDialog.open_calibration()`은 호출 전에
 `visual = dataset / f"{thermal.stem}_visual.jpg"` → `visual.exists()` 체크로
 이미 검증을 수행한다.
 

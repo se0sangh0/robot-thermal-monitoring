@@ -78,7 +78,16 @@ ThermoGuard/
 │   ├── pipeline/
 │   │   └── ...                # 보관된 비운영 구현
 │   └── tools/
-│       ├── product_dashboard.py  # 운영 대시보드 본체
+│       ├── product_dashboard.py  # 운영 대시보드 본체(화면 구성·촬영·분석 흐름)
+│       ├── dashboard_analysis.py # 촬영 이미지 쌍 ROI 분석
+│       ├── dashboard_api_client.py # 카메라 연결 확인·Backend API 요청
+│       ├── dashboard_charts.py   # 온도 추이 그래프·상태 게이지
+│       ├── dashboard_events.py   # 알림 이벤트 목록 처리
+│       ├── dashboard_metrics.py  # 운영 지표 집계
+│       ├── dashboard_theme.py    # 공통 색상·ttk 스타일
+│       ├── critical_alert_popup.py # 위험 온도 팝업
+│       ├── settings_dialog.py    # 환경설정 창
+│       ├── telegram_settings_panel.py # 환경설정 Telegram 탭
 │       ├── telegram_dispatcher.py
 │       ├── asset_api_client.py   # 장비 DB ID 등록·재사용
 │       ├── roi_api_client.py     # ROI DB 동기화
@@ -176,10 +185,15 @@ sudo journalctl -u hotspot-backend.service -n 200 --no-pager
 
 ### 2. Product Dashboard
 
-대시보드는 호스트 단위 단일 인스턴스 잠금을 사용하며, 유효하지 않은 설정·마운트
-루트 데이터 경로·잘못된 임계값에서는 카메라에 접근하지 않고 종료합니다. 공장에서는
-외부 설정·환경 파일과 공용 lock을 지정하는 런처로만 실행합니다. 전환 전에는 다음
-읽기 전용 점검을 먼저 통과해야 합니다.
+대시보드는 시작할 때 중복 실행 방지 잠금을 잡습니다. 이미 실행 중이면 새 창을 열지
+않고 경고 후 종료하며, 잠금은 프로세스가 끝나면(비정상 종료 포함) 자동으로 풀립니다.
+공장 모드에서는 root가 만든 호스트 공용 `/run/thermoguard/dashboard.lock`을, 개발
+환경(Windows 포함)에서는 계정별 임시 폴더의 `thermoguard-dashboard*.lock`을
+사용합니다.
+
+유효하지 않은 설정·마운트 루트 데이터 경로·잘못된 임계값에서는 카메라에 접근하지
+않고 종료합니다. 공장에서는 외부 설정·환경 파일과 공용 lock을 지정하는 런처로만
+실행합니다. 전환 전에는 다음 읽기 전용 점검을 먼저 통과해야 합니다.
 
 ```bash
 sudo -u thermoguard env \
