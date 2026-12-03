@@ -109,7 +109,7 @@ def add_new_roi(name: str = "") -> int:
         import tkinter as tk
         root = tk.Tk()
         root.withdraw()
-        name = sd.askstring("New ROI", "ROI name:", parent=root)
+        name = sd.askstring("ROI 추가", "ROI 이름을 입력하세요.", parent=root)
         root.destroy()
         if not name:
             return -1
@@ -366,9 +366,8 @@ def _save_all_rois():
                       f"    캘리브레이션을 다시 수행하세요.")
                 messagebox.showwarning(
                     "ROI 범위 초과",
-                    f"'{r['name']}' ROI가 캘리브레이션 영역 밖에 있습니다.\n\n"
-                    f"호모그래피 변환이 정확하지 않은 영역입니다.\n"
-                    f"ROI를 캘리브레이션 대응점 범위 안으로 옮기세요.",
+                    f"'{r['name']}' ROI가 보정 영역 밖에 있습니다.\n"
+                    "이 영역에서는 좌표 변환이 부정확합니다. ROI를 보정 대응점 안쪽으로 옮기세요.",
                 )
                 continue
 
@@ -579,7 +578,7 @@ def main(event_pump=None, display_bounds=None):
             dx2 = _image_x_offset + int(r["x2"] / scale)
             dy2 = int(r["y2"] / scale)
             cv2.rectangle(disp, (dx1, dy1), (dx2, dy2), color, thickness)
-            label = f"{r['name']} {'◀' if i == selected_idx else ''}"
+            label = f"{r['name']} <" if i == selected_idx else r["name"]
             cv2.putText(disp, label, (dx1, dy1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
         # 현재 드래그 중인 박스
@@ -597,7 +596,7 @@ def main(event_pump=None, display_bounds=None):
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
         # 상태 텍스트
-        mode_text = "Visual mode (H→thermal)"
+        mode_text = "Visual mode (H->thermal)"
         sel_name = rois[selected_idx]["name"] if 0 <= selected_idx < len(rois) else "(none)"
         status = f"{mode_text} | Selected: {sel_name} | ROIs: {len(rois)}"
         cv2.putText(

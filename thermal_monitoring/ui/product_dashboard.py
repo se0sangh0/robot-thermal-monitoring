@@ -447,7 +447,7 @@ class ProductDashboard:
     def _on_trend_period_changed(self, _event=None):
         label = self.trend_period_var.get()
         self.trend_history_hours = self.HISTORY_PERIODS.get(label, 168)
-        self.trend_title_label.configure(text="최근 전체온도추이")
+        self.trend_title_label.configure(text="전체 ROI 최대 온도 추이")
         self._draw_temperature_trend()
         if self.cfg.backend.enabled:
             self._maintenance_executor.submit(self._sync_temperature_history)
@@ -481,7 +481,9 @@ class ProductDashboard:
         tk.Label(head, text=title, bg=COLORS["card"], fg=COLORS["text"],
                  font=("맑은 고딕", 12, "bold")).pack(side="left")
         stamp = tk.Label(head, text="촬영 시각 —", bg=COLORS["card"], fg=COLORS["muted"], font=("맑은 고딕", 9))
-        stamp.pack(side="right")
+        stamp.configure(anchor="e", justify="right")
+        stamp.pack(side="right", fill="x", expand=True, padx=(8, 0))
+        wrap_to_width(stamp)
         image = tk.Canvas(
             frame,
             bg=COLORS["dark"],
@@ -514,7 +516,7 @@ class ProductDashboard:
         head = tk.Frame(panel, bg=COLORS["card"]); head.pack(fill="x", padx=14, pady=(10, 4))
         self.trend_title_label = tk.Label(
             head,
-            text="최근 전체온도추이",
+            text="전체 ROI 최대 온도 추이",
             bg=COLORS["card"],
             fg=COLORS["text"],
             font=("맑은 고딕", 12, "bold"),
@@ -541,7 +543,9 @@ class ProductDashboard:
         self.trend_delta_label.pack(side="left", padx=16)
         self.trend_roi_label = tk.Label(values, text="최대 온도 ROI —", bg=COLORS["card"],
                                         fg=COLORS["muted"], font=("맑은 고딕", 10))
-        self.trend_roi_label.pack(side="right")
+        self.trend_roi_label.configure(anchor="e", justify="right")
+        self.trend_roi_label.pack(side="right", fill="x", expand=True)
+        wrap_to_width(self.trend_roi_label)
         charts = tk.Frame(panel, bg=COLORS["card"])
         charts.pack(fill="both", expand=True, padx=12, pady=(8, 12))
         self.status_gauge_canvas = tk.Canvas(
@@ -735,9 +739,7 @@ class ProductDashboard:
         label = self.alert_period_var.get()
         self.alert_history_hours = self.HISTORY_PERIODS.get(label, 168)
         if self.alert_range_label is not None:
-            self.alert_range_label.configure(
-                text=f"조회 범위: 현재 시각 기준 최근 {label}"
-            )
+            self.alert_range_label.configure(text=f"최근 {label}")
         self._render_alert_cards()
         self._refresh_alert_history()
 
@@ -752,7 +754,7 @@ class ProductDashboard:
         if tree is None or not tree.selection():
             messagebox.showinfo(
                 "알림 확인",
-                "확인 처리할 알림을 선택하세요.",
+                "확인할 알림을 선택하세요.",
                 parent=self.alert_window or self.root,
             )
             return
@@ -812,9 +814,11 @@ class ProductDashboard:
             selected_history,
             self.TREND_DRAW_POINTS,
         )
-        width = max(canvas.winfo_width(), 480)
-        height = max(canvas.winfo_height(), 220)
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
         left, top, right, bottom = 54, 18, width - 18, height - 36
+        if right <= left or bottom <= top:
+            return
         baseline = self.cfg.roi.baseline_temp
         warning = baseline + self.cfg.roi.warning_delta
         critical = baseline + self.cfg.roi.critical_delta
@@ -847,7 +851,7 @@ class ProductDashboard:
                                    fill=COLORS["green"], outline="")
                 self._trend_hover_points.append((left, y_for(value), captured_at, float(value)))
             canvas.create_text((left + right)//2, (top + bottom)//2,
-                               text="촬영 데이터가 쌓이면 온도 추이가 표시됩니다.",
+                               text="촬영값 2개부터 추이를 표시합니다.",
                                fill=COLORS["muted"], font=("맑은 고딕", 10))
             return
         points = []
@@ -894,11 +898,13 @@ class ProductDashboard:
         """Draw the latest NORMAL/WARNING/CRITICAL state as a semicircle gauge."""
         canvas = self.status_gauge_canvas
         canvas.delete("all")
-        width = max(canvas.winfo_width(), 260)
-        height = max(canvas.winfo_height(), 210)
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
         center_x = width / 2
-        center_y = min(height - 48, 155)
-        radius = min(width * 0.39, center_y - 28)
+        center_y = min(height - canvas.winfo_pixels("33p"), 155)
+        radius = min(width * 0.39, center_y - canvas.winfo_pixels("22p"))
+        if radius <= 0:
+            return
         bbox = (
             center_x - radius,
             center_y - radius,
@@ -906,13 +912,6 @@ class ProductDashboard:
             center_y + radius,
         )
 
-        canvas.create_text(
-            center_x,
-            16,
-            text="현재 온도 상태",
-            fill=COLORS["text"],
-            font=("맑은 고딕", 11, "bold"),
-        )
         # Tk의 0도는 오른쪽이므로 위험→경고→정상 순서로 반원을 그린다.
         for start, extent, color in (
             (4, 54, COLORS["red"]),
@@ -975,7 +974,7 @@ class ProductDashboard:
             if latest_temp is not None
             else "측정 대기"
         )
-        label_y = center_y + 26
+        label_y = center_y + canvas.winfo_pixels("18p")
         canvas.create_text(
             center_x,
             label_y,
@@ -992,7 +991,7 @@ class ProductDashboard:
         )
         canvas.create_text(
             center_x,
-            center_y - radius - 15,
+            center_y - radius - canvas.winfo_pixels("13p"),
             text="경고",
             fill=COLORS["orange"],
             font=("맑은 고딕", 9, "bold"),
@@ -2030,15 +2029,10 @@ class ProductDashboard:
         height = max(1, canvas.winfo_height())
         canvas.delete("all")
         if source is None:
-            waiting_text = (
-                "열화상 이미지 수신 대기 중"
-                if kind == "thermal"
-                else "가시광 이미지 수신 대기 중"
-            )
             canvas.create_text(
                 width // 2,
                 height // 2,
-                text=waiting_text,
+                text="이미지 수신 대기",
                 fill="#9aa9b6",
                 font=("맑은 고딕", 11),
             )
@@ -2134,10 +2128,9 @@ class ProductDashboard:
     def _operating_log_summary_text(self) -> str:
         m = self.metrics
         return (
-            f"연결 성공률 {m.rate(m.connection_successes, m.connection_attempts):.1f}%   |   "
-            f"캡처 성공률 {m.rate(m.capture_successes, m.capture_attempts):.1f}%   |   "
-            f"분석 정상 완료 {m.analysis_ok}회   |   예외 처리 {m.exception_count}회   |   "
-            f"상태 {self.lifecycle}"
+            f"연결 성공률 {m.rate(m.connection_successes, m.connection_attempts):.1f}% · "
+            f"촬영 성공률 {m.rate(m.capture_successes, m.capture_attempts):.1f}% · "
+            f"분석 완료 {m.analysis_ok}회 · 예외 처리 {m.exception_count}회 · 상태 {self.lifecycle}"
         )
 
     def _clear_operating_log_references(self, window=None) -> None:
@@ -2896,7 +2889,8 @@ class SettingsDialog:
             self._close_telegram_login_window()
             messagebox.showinfo(
                 "Telegram 로그인",
-                f"{detail}\n\n알림 전송 버튼을 활성화하면 위험(Critical) 알림을 받을 수 있습니다.",
+                f"{detail}\n\n"
+                "위험(Critical) 알림을 받으려면 알림 전송을 켜세요.",
                 parent=self.win,
             )
         else:
@@ -2912,7 +2906,7 @@ class SettingsDialog:
 
         if not messagebox.askyesno(
             "Telegram 로그아웃",
-            "저장된 Bot Token과 Chat ID를 이 PC에서 삭제하시겠습니까?",
+            "이 PC에서 Bot Token과 Chat ID를 삭제할까요?",
             parent=self.win,
         ):
             return
@@ -3064,7 +3058,7 @@ class SettingsDialog:
     def _path_field(self, parent, label, variable, row):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=8, padx=(0, 12))
         ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", pady=8)
-        ttk.Button(parent, text="찾아보기...", command=self._browse_dataset_dir).grid(
+        ttk.Button(parent, text="찾아보기", command=self._browse_dataset_dir).grid(
             row=row, column=2, sticky="e", padx=(8, 0), pady=8)
         parent.columnconfigure(1, weight=1)
 
@@ -3090,7 +3084,7 @@ class SettingsDialog:
         """가장 최신의 Thermal/Visual 완성 쌍을 반환한다 (공용 pairs 모듈 위임)."""
         return pairs.latest_complete_pair(dataset)
     def open_roi_editor(self):
-        if not self._require_factory_capture_quiescent("ROI를 변경"):
+        if not self._require_factory_capture_quiescent("ROI 변경"):
             return
         dataset = resolve_runtime_path(self.d.cfg.paths.dataset_dir)
         if not dataset.exists():
@@ -3099,8 +3093,8 @@ class SettingsDialog:
         if pair is None:
             messagebox.showwarning(
                 "ROI 설정",
-                "완성된 열화상·가시광 이미지 쌍이 없습니다.\n"
-                "이미지 수집이 완료된 후 다시 시도하세요.",
+                "열화상·가시광 이미지 쌍이 없습니다.\n"
+                "촬영이 끝나면 다시 시도하세요.",
                 parent=self.win,
             )
             return
@@ -3150,8 +3144,8 @@ class SettingsDialog:
         if pair is None:
             messagebox.showwarning(
                 "캘리브레이션",
-                "완성된 열화상·가시광 이미지 쌍이 없습니다.\n"
-                "이미지 수집이 완료된 후 다시 시도하세요.",
+                "열화상·가시광 이미지 쌍이 없습니다.\n"
+                "촬영이 끝나면 다시 시도하세요.",
                 parent=self.win,
             )
             return
@@ -3196,9 +3190,8 @@ class SettingsDialog:
             self._end_tool()
         if saved and self.win.winfo_exists() and messagebox.askyesno(
             "ROI 설정",
-            "캘리브레이션이 완료되었습니다.\n\n"
-            "가시광 이미지에서 ROI 영역을 설정하시겠습니까?\n"
-            "(가시광에서 지정한 ROI는 열화상 좌표로 자동 변환됩니다.)",
+            "캘리브레이션을 마쳤습니다. 가시광 이미지에서 ROI를 설정할까요?\n"
+            "지정한 영역은 열화상 좌표로 자동 변환됩니다.",
             parent=self.win,
         ):
             self.win.after_idle(self.open_roi_editor)
@@ -3218,15 +3211,15 @@ class SettingsDialog:
         # Prevent factory capture from observing a changing local configuration.
         messagebox.showerror(
             "촬영 정지 필요",
-            f"현장에서 {action} 전에 촬영을 정지하고 이전 CaptureSession과 "
-            "GigE reader의 종료가 완료될 때까지 기다리세요.",
+            f"현장 모드에서는 {action} 전에 촬영을 정지하세요.\n"
+            "촬영 세션과 GigE 리더가 모두 종료될 때까지 기다리세요.",
             parent=self.win,
         )
         return False
 
     def save(self):
         try:
-            if not self._require_factory_capture_quiescent("설정을 저장하기"):
+            if not self._require_factory_capture_quiescent("설정 저장"):
                 return
 
             camera_ip = self.ip.get().strip()

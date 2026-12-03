@@ -42,10 +42,10 @@ CALIBRATION_WINDOW_MIN_HEIGHT = 240
 # 현장 PC 모니터 해상도에 맞춰 사용하는 최종 작업창 비율이다.
 CALIBRATION_WINDOW_RATIO = 0.40
 _BUTTONS = [
-    ("Save",  (50, 160, 50), "save"),
-    ("Undo",  (160, 160, 50), "undo"),
-    ("Reset", (180, 80, 50), "reset"),
-    ("Quit",  (50, 50, 180), "quit"),
+    ("Save [S]",  (50, 160, 50), "save"),
+    ("Undo [Z]",  (160, 160, 50), "undo"),
+    ("Reset [R]", (180, 80, 50), "reset"),
+    ("Quit [Q]",  (50, 50, 180), "quit"),
 ]
 
 
@@ -418,11 +418,6 @@ def run_calibration(
                     zoomed = cv2.rectangle(zoomed, (0, 0), (zw - 1, zh - 1), (255, 255, 0), 1)
                     r[py:py + zh, px:px + zw] = zoomed
 
-        cv2.putText(t, "Thermal | S: save  R: reset  Z: undo  Q: quit",
-                    (10, t.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
-        cv2.putText(r, "RGB | S: save  R: reset  Z: undo  Q: quit",
-                    (10, r.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
-
         canvas = np.zeros(
             (canvas_height, canvas_width, 3), dtype=np.uint8,
         )
@@ -574,13 +569,13 @@ def _show_error_dialog(mean_error: float, max_error: float, pair_count: int):
         root.withdraw()
         messagebox.showwarning(
             "캘리브레이션 보정 필요",
-            "캘리브레이션 오차가 허용 기준보다 큽니다.\n"
+            "오차가 허용 기준을 넘었습니다.\n"
             "보정값을 저장하지 않았습니다.\n\n"
             f"대응점: {pair_count}쌍\n"
             f"평균 오차: {mean_error:.2f}px\n"
             f"최대 오차: {max_error:.2f}px\n\n"
             f"허용 기준: 평균 {MAX_MEAN_ERROR_PX:.1f}px 이하, 최대 {MAX_POINT_ERROR_PX:.1f}px 이하\n\n"
-            "전체 리셋(R) 후 화면 전체에 고르게 분포된 대응점을 다시 선택하세요.",
+            "R로 초기화한 뒤 화면 전체에 고르게 대응점을 다시 지정하세요.",
         )
         root.destroy()
     except Exception:
@@ -596,12 +591,9 @@ def _show_minimum_points_dialog(pair_count: int):
         root.withdraw()
         messagebox.showwarning(
             "캘리브레이션 대응점 부족",
-            "캘리브레이션을 완료하려면 대응점을 6쌍 이상 지정해야 합니다.\n"
+            f"현재 {pair_count}쌍 · 최소 {MIN_CALIBRATION_POINT_PAIRS}쌍\n"
             "보정값을 저장하지 않았습니다.\n\n"
-            f"현재 대응점: {pair_count}쌍\n"
-            f"필요 대응점: {MIN_CALIBRATION_POINT_PAIRS}쌍 이상\n\n"
-            "RGB와 Thermal 이미지에서 같은 위치의 대응점을 추가로 선택한 뒤 "
-            "다시 저장하세요.",
+            "가시광과 열화상에서 같은 지점을 추가한 뒤 다시 저장하세요.",
         )
         root.destroy()
     except Exception:
@@ -630,9 +622,8 @@ def _show_calibration_quality_dialog(
         root = tk.Tk()
         root.withdraw()
         messagebox.showinfo(
-            "캘리브레이션 저장 완료 · 점 분포 정보",
-            "캘리브레이션을 저장했습니다.\n"
-            "\n"
+            "캘리브레이션 저장 완료",
+            "대응점 분포\n\n"
             f"{metrics_text('Thermal', thermal_metrics)}\n\n"
             f"{metrics_text('Visual', visual_metrics)}\n\n"
             f"평균 재투영 오차: {mean_error:.2f}px\n"

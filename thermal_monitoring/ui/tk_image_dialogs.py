@@ -341,15 +341,15 @@ class RoiTkDialog:
 
     def _show_resolution_status(self):
         current_text = (
-            f"현재 이미지: Thermal {self.current_thermal_size[0]}×{self.current_thermal_size[1]} / "
-            f"Visual {self.current_visual_size[0]}×{self.current_visual_size[1]}"
+            f"현재 열화상 {self.current_thermal_size[0]}×{self.current_thermal_size[1]} · "
+            f"가시광 {self.current_visual_size[0]}×{self.current_visual_size[1]}"
         )
         if self._resolution_status == "unknown":
             messagebox.showinfo(
                 "캘리브레이션 해상도 검사 불가",
-                "기존 캘리브레이션 파일에 원본 이미지 해상도 정보가 없습니다.\n\n"
+                "기존 보정 파일에 원본 해상도 정보가 없습니다.\n\n"
                 f"{current_text}\n\n"
-                "ROI 작업은 계속할 수 있습니다. 다음 캘리브레이션부터 해상도가 저장됩니다.",
+                "ROI 편집은 계속할 수 있습니다. 다음 보정부터 해상도를 저장합니다.",
                 parent=self.win,
             )
             return
@@ -357,21 +357,20 @@ class RoiTkDialog:
         saved_thermal = tuple(int(value) for value in self._calib_thermal_size)
         saved_visual = tuple(int(value) for value in self._calib_visual_size)
         saved_text = (
-            f"캘리브레이션: Thermal {saved_thermal[0]}×{saved_thermal[1]} / "
-            f"Visual {saved_visual[0]}×{saved_visual[1]}"
+            f"보정 시 열화상 {saved_thermal[0]}×{saved_thermal[1]} · 가시광 {saved_visual[0]}×{saved_visual[1]}"
         )
         if self._resolution_status == "match":
             messagebox.showinfo(
                 "캘리브레이션 해상도 일치",
-                f"{saved_text}\n{current_text}\n\n원본 이미지 해상도가 일치합니다.",
+                f"{saved_text}\n{current_text}",
                 parent=self.win,
             )
         else:
             messagebox.showwarning(
                 "캘리브레이션 해상도 불일치",
                 f"{saved_text}\n{current_text}\n\n"
-                "원본 이미지 해상도가 다르므로 ROI 좌표가 어긋날 수 있습니다.\n"
-                "검사 결과만 안내하며 ROI 작업은 차단하지 않습니다.",
+                "해상도가 달라 ROI 좌표가 어긋날 수 있습니다.\n"
+                "ROI 편집은 계속할 수 있습니다.",
                 parent=self.win,
             )
 
@@ -557,9 +556,8 @@ class RoiTkDialog:
                 self.redraw()
                 messagebox.showwarning(
                     "ROI 범위 초과",
-                    "선택한 ROI가 캘리브레이션 가능 영역을 벗어났습니다.\n\n"
-                    "노란색 캘리브레이션 영역 안에서 다시 지정하세요.\n"
-                    "기존 ROI 좌표는 변경하지 않았습니다.",
+                    "ROI가 보정 영역을 벗어났습니다.\n"
+                    "노란 영역 안에서 다시 지정하세요. 기존 ROI 좌표는 유지됩니다.",
                     parent=self.win,
                 )
                 return
@@ -652,9 +650,8 @@ class RoiTkDialog:
             if not roi_is_inside_calibration_hull(roi, self._calib_hull):
                 messagebox.showwarning(
                     "ROI 범위 초과",
-                    f"'{roi['name']}' ROI가 캘리브레이션 영역 밖에 있습니다.\n\n"
-                    f"호모그래피 변환이 정확하지 않은 영역입니다.\n"
-                    f"ROI를 캘리브레이션 대응점 범위 안으로 옮기세요.",
+                    f"'{roi['name']}' ROI가 보정 영역 밖에 있습니다.\n"
+                    "이 영역에서는 좌표 변환이 부정확합니다. ROI를 보정 대응점 안쪽으로 옮기세요.",
                     parent=self.win,
                 )
                 return False
@@ -674,12 +671,10 @@ class RoiTkDialog:
                 messagebox.showwarning(
                     "ROI 범위 초과",
                     f"'{roi['name']}' ROI의 열화상 좌표가 유효하지 않습니다.\n\n"
-                    f"변환 좌표: ({raw_x1},{raw_y1})-({raw_x2},{raw_y2})\n"
-                    "허용 범위: 0 ≤ x1 < x2 ≤ 640\n"
-                    "           0 ≤ y1 < y2 ≤ 480\n\n"
-                    "오른쪽·아래쪽 끝 좌표 640/480은 영역에 포함되지 않는 경계입니다.\n\n"
-                    f"ROI를 카메라 중앙 쪽으로 옮기거나\n"
-                    f"캘리브레이션 대응점을 카메라 전체에 고르게 다시 지정하세요.",
+                    f"변환 좌표 ({raw_x1},{raw_y1})-({raw_x2},{raw_y2})\n"
+                    "허용 범위 0 ≤ x1 < x2 ≤ 640, 0 ≤ y1 < y2 ≤ 480\n"
+                    "오른쪽 끝 640과 아래쪽 끝 480은 영역에서 제외됩니다.\n\n"
+                    "ROI를 화면 중앙으로 옮기거나 보정 대응점을 화면 전체에 고르게 다시 지정하세요.",
                     parent=self.win,
                 )
                 return False
