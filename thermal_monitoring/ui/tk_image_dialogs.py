@@ -16,6 +16,7 @@ from ..config import (
     RoiEntry, factory_mode_enabled, load_config, require_approved_config, resolve_runtime_path,
     save_collection_config,
 )
+from .tk_controls import BUTTON_FONT, grid_button_row, icon_image, icon_label, wrap_to_width
 
 
 try:
@@ -215,6 +216,9 @@ def _roi_values(entry) -> tuple[str, int, int, int, int]:
     return entry.name, entry.x1, entry.y1, entry.x2, entry.y2
 
 
+ROI_INSTRUCTION = "가시광 이미지에서 드래그해 감시 영역을 지정하세요."
+
+
 class RoiTkDialog:
     def __init__(self, parent, thermal_path: str, visual_path: str, *, expected_config=None):
         self.parent = parent
@@ -276,7 +280,7 @@ class RoiTkDialog:
         self._load_rois()
 
         self.win = tk.Toplevel(parent)
-        self.win.title("ROI 설정 · 작업 중")
+        self.win.title("ROI 설정")
         apply_adaptive_geometry(
             self.win,
             parent,
@@ -285,7 +289,6 @@ class RoiTkDialog:
             minimum=(600, 360),
             maximum=(1400, 900),
         )
-        self.win.minsize(600, 360)
         self.win.resizable(True, True)
         self.win.transient(parent)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -294,13 +297,14 @@ class RoiTkDialog:
 
         header = ttk.Frame(self.win, padding=(12, 8))
         header.grid(row=0, column=0, sticky="ew")
-        ttk.Label(
-            header,
-            text="가시광 이미지에서 감시 영역을 지정하세요.",
-            font=("맑은 고딕", 10, "bold"),
-        ).pack(side="left")
-        self.status = ttk.Label(header, text="")
-        self.status.pack(side="right")
+        self.guidance = icon_label(header, text=ROI_INSTRUCTION, font=BUTTON_FONT)
+        self.guidance.pack(fill="x")
+        self.selection_label = ttk.Label(header, justify="left")
+        self.selection_label.pack(fill="x")
+        wrap_to_width(self.selection_label)
+        self.status = ttk.Label(header)
+        self.status.pack(fill="x")
+        wrap_to_width(self.status)
 
         self.canvas = tk.Canvas(self.win, background="#0b1014", highlightthickness=0)
         self.canvas.grid(row=1, column=0, sticky="nsew", padx=10)
@@ -311,19 +315,16 @@ class RoiTkDialog:
 
         toolbar = ttk.Frame(self.win, padding=10)
         toolbar.grid(row=2, column=0, sticky="ew")
-        for column, (text, command) in enumerate((
-            ("New", self.add),
-            ("Next", self.next),
-            ("Del", self.delete),
-            ("Undo", self.undo),
-            ("Reset", self.reset),
-            ("Save", self.save),
-            ("Quit", self.close),
-        )):
-            toolbar.columnconfigure(column, weight=1)
-            ttk.Button(toolbar, text=text, command=command).grid(
-                row=0, column=column, sticky="ew", padx=3,
+        grid_button_row(toolbar, [
+            ttk.Button(toolbar, text=text, command=command, style="Roi.TButton")
+            for text, command in (
+                ("추가", self.add), ("다음", self.next), ("삭제", self.delete),
+                ("되돌리기", self.undo), ("전체 삭제", self.reset), ("저장", self.save),
+                ("닫기", self.close),
             )
+        ])
+        toolbar.update_idletasks()
+        self.win.minsize(max(600, toolbar.winfo_reqwidth()), 360)
 
         for key, command in (
             ("<Key-n>", self.add),
@@ -453,12 +454,11 @@ class RoiTkDialog:
                 dash=(6, 4),
             )
             label_x, label_y = hull_points[0], hull_points[1]
-            self.canvas.create_text(
+            self._draw_image_label(
                 label_x + 6,
                 max(self.image_rect.y + 12, label_y - 12),
-                text="캘리브레이션 ROI 설정 가능 영역",
+                text="ROI 설정 가능 영역",
                 fill="#ffd166",
-                anchor="w",
                 font=("맑은 고딕", 9, "bold"),
             )
         for index, roi in enumerate(self.rois):
@@ -470,10 +470,17 @@ class RoiTkDialog:
                 outline=color,
                 width=3 if index == self.selected else 1,
             )
-            self.canvas.create_text(
+            self._draw_image_label(
                 x1 + 4, max(self.image_rect.y + 10, y1 - 10),
-                text=roi["name"], fill=color, anchor="w",
+                text=roi["name"], fill=color,
             )
+        selected = self.rois[self.selected] if 0 <= self.selected < len(self.rois) else None
+        name = selected["name"] if selected is not None else "없음"
+        self.selection_label.configure(text=f"선택 {name} · 총 {len(self.rois)}개")
+        guidance = ROI_INSTRUCTION
+        guidance_color = ""
+        guidance_image = ""
+        coordinate_text = ""
         if self.drag_start and self.drag_end:
             x1, y1 = self.image_rect.to_canvas(*self.drag_start)
             x2, y2 = self.image_rect.to_canvas(*self.drag_end)
@@ -490,32 +497,29 @@ class RoiTkDialog:
             self.canvas.create_rectangle(
                 x1, y1, x2, y2, outline=drag_color, width=3,
             )
-            state_text = "" if inside_hull else " · ⚠ 캘리브레이션 가능 영역 밖"
-            self.status.configure(
-                text=(
-                    "설정 중(Thermal 640×480 좌표): "
-                    f"{roi_coordinate_text(transformed_roi_bounds(drag_roi, self.inverse_homography))}"
-                    f"{state_text}"
-                ),
-                foreground=drag_color,
-            )
-        elif 0 <= self.selected < len(self.rois):
-            selected = self.rois[self.selected]
-            thermal_bounds = thermal_bounds_for_roi(
-                selected, self.inverse_homography,
-            )
-            self.status.configure(
-                text=(
-                    f"선택: {selected['name']} · Thermal 640×480 좌표: "
-                    f"{roi_coordinate_text(thermal_bounds)} · 전체 {len(self.rois)}개"
-                ),
-                foreground="",
-            )
-        else:
-            self.status.configure(
-                text=f"선택: 없음 · 전체 {len(self.rois)}개",
-                foreground="",
-            )
+            if not inside_hull:
+                guidance = "보정 영역 밖"
+                guidance_color = "#9b251d"
+                guidance_image = icon_image(self.guidance, "warning", BUTTON_FONT, guidance_color)
+            bounds = transformed_roi_bounds(drag_roi, self.inverse_homography)
+            coordinate_text = f"지정 중 · 열화상 640×480 좌표 {roi_coordinate_text(bounds)}"
+        elif selected is not None:
+            bounds = thermal_bounds_for_roi(selected, self.inverse_homography)
+            coordinate_text = f"열화상 640×480 좌표 {roi_coordinate_text(bounds)}"
+        self.guidance.configure(text=guidance, foreground=guidance_color, image=guidance_image)
+        self.status.configure(text=coordinate_text)
+
+    def _draw_image_label(self, x, y, **options):
+        rect = self.image_rect
+        item = self.canvas.create_text(x, y, anchor="w", width=max(1, rect.width - 8), **options)
+        left, top, right, bottom = self.canvas.bbox(item)
+        dx = max(rect.x - left, min(0, rect.x + rect.width - right))
+        dy = max(rect.y - top, min(0, rect.y + rect.height - bottom))
+        self.canvas.move(item, dx, dy)
+        background = self.canvas.create_rectangle(
+            left + dx, top + dy, right + dx, bottom + dy, fill="#0b1014", outline="",
+        )
+        self.canvas.tag_lower(background, item)
 
     def _source_point(self, event) -> tuple[int, int] | None:
         if not self.image_rect or not self.image_rect.contains(event.x, event.y):

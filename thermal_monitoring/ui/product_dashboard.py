@@ -52,6 +52,10 @@ from ..services.history_api import (
 )
 from ..services.telegram_dispatcher import TelegramDispatcher
 from ..services.measurement_recorder import MeasurementRecorder
+from .tk_controls import (
+    ALERT_TITLE_FONT, BUTTON_FONT, BUTTON_PADDING, ICON_GAP, STATUS_FONT,
+    action_images, grid_button_row, icon_image, icon_label, wrap_to_width,
+)
 
 _file_log = get_logger("tools.dashboard")
 
@@ -266,32 +270,23 @@ class ProductDashboard:
                         background=COLORS["card"], fieldbackground=COLORS["card"],
                         foreground=COLORS["text"])
         style.configure("Treeview.Heading", font=("맑은 고딕", 10, "bold"))
-        style.configure("Action.TButton", font=("맑은 고딕", 10, "bold"), padding=8)
-        style.configure(
-            "Active.Action.TButton",
-            font=("맑은 고딕", 10, "bold"),
-            padding=8,
-            background=COLORS["blue"],
-            foreground="white",
-        )
-        style.map(
-            "Active.Action.TButton",
-            background=[("active", COLORS["blue"]), ("pressed", COLORS["blue"])],
-            foreground=[("active", "white"), ("pressed", "white")],
-        )
-        style.configure(
-            "Active.TButton",
-            background=COLORS["blue"],
-            foreground="white",
-        )
-        style.map(
-            "Active.TButton",
-            background=[("active", COLORS["blue"]), ("pressed", COLORS["blue"])],
-            foreground=[("active", "white"), ("pressed", "white")],
-        )
-        style.configure("Side.TButton", font=("맑은 고딕", 11, "bold"), padding=11)
-
-    # ── Tk thread handoff ─────────────────────────────────────
+        style.configure("TButton", font=BUTTON_FONT, padding=BUTTON_PADDING, width=-10)
+        style.configure("Action.TButton", width=-14, compound="left", space=ICON_GAP)
+        # ttk는 자식 스타일에 상태표를 지정하면 부모의 상태표를 대체한다.
+        for option, color in (("background", COLORS["blue"]), ("foreground", "white")):
+            states = style.map("TButton", option) or style.map(".", option)
+            style.map("TButton", **{option: [("selected", "!disabled", color), *states]})
+        for name, shape in (("Start", "start"), ("Stop", "stop"), ("Refresh", "refresh"),
+                            ("Log", "log"), ("Settings", "settings")):
+            style.configure(f"{name}.Action.TButton", image=action_images(self.root, shape))
+        style.configure("Tool.TButton", width=0)
+        style.configure("Roi.TButton", padding=(4, BUTTON_PADDING[1]), width=0)
+        style.configure("Telegram.TButton", width=0, padding=(8, BUTTON_PADDING[1]))
+        style.configure("Nav.TButton", background=COLORS["panel"],
+                        foreground=COLORS["muted"], relief="flat")
+        style.map("Nav.TButton", background=[("selected", COLORS["blue"]), ("active", COLORS["blue"])],
+                  foreground=[("selected", "white"), ("active", "white")],
+                  relief=[("selected", "sunken")])
 
     def _post_to_ui(self, callback: Callable[[], None]) -> bool:
         """Queue worker results for execution only by the Tk main thread.
@@ -374,28 +369,34 @@ class ProductDashboard:
         self._update_carousel_navigation()
 
     def _build_header(self):
-        header = tk.Frame(self.root, bg=COLORS["navy"], height=82,
+        header = tk.Frame(self.root, bg=COLORS["navy"],
                           highlightbackground=COLORS["line"], highlightthickness=1)
-        header.pack(fill="x"); header.pack_propagate(False)
-        left = tk.Frame(header, bg=COLORS["navy"]); left.pack(side="left", padx=24, pady=11)
+        header.pack(fill="x")
+        header.columnconfigure(1, weight=1)
+        left = tk.Frame(header, bg=COLORS["navy"])
+        left.grid(row=0, column=0, sticky="w", padx=(24, 8), pady=8)
         tk.Label(left, text="로봇 열화상 모니터링", bg=COLORS["navy"], fg="white",
                  font=("맑은 고딕", 20, "bold")).pack(anchor="w")
 
-        right = tk.Frame(header, bg=COLORS["navy"]); right.pack(side="right", padx=22, pady=16)
-        self.header_state = tk.Label(right, text="● 확인 중", bg=COLORS["navy"], fg="#ffd166",
-                                     font=("맑은 고딕", 11, "bold"))
-        self.header_state.pack(anchor="e")
+        self.header_state = tk.Label(left, bg=COLORS["navy"], font=STATUS_FONT,
+                                     compound="left", padx=ICON_GAP)
+        self.header_state.pack(anchor="w")
+        right = tk.Frame(header, bg=COLORS["navy"])
+        right.grid(row=0, column=1, sticky="ew", padx=(8, 22), pady=8)
+        right.columnconfigure(0, weight=1)
         self.header_time = tk.Label(right, text="마지막 갱신 —", bg=COLORS["navy"], fg="#c7d6e5",
                                     font=("맑은 고딕", 10))
-        self.header_time.pack(side="left", padx=(0, 14), pady=(5, 0))
+        self.header_time.grid(row=0, column=0, sticky="e", padx=(0, 14))
         self.header_refresh_interval = tk.Label(
             right, text=f"{self.REFRESH_SECONDS}초마다 자동 갱신",
             bg=COLORS["navy"], fg="#c7d6e5", font=("맑은 고딕", 10),
         )
-        self.header_refresh_interval.pack(side="left", pady=(5, 0))
+        self.header_refresh_interval.grid(row=0, column=1, sticky="e")
         self.header_stability = tk.Label(right, text="API 연결 안정성 —", bg=COLORS["navy"],
                                          fg=COLORS["muted"], font=("맑은 고딕", 10, "bold"))
-        self.header_stability.pack(side="left", padx=(14, 0), pady=(5, 0))
+        self.header_stability.configure(anchor="e", justify="right")
+        self.header_stability.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+        wrap_to_width(self.header_stability)
 
     def _build_toolbar(self, parent):
         toolbar = tk.Frame(parent, bg=COLORS["panel"],
@@ -405,46 +406,35 @@ class ProductDashboard:
                  font=("맑은 고딕", 11, "bold")).pack(side="left", padx=14)
         controls = tk.Frame(toolbar, bg=COLORS["panel"])
         controls.pack(side="right", padx=8, pady=7)
-        self.capture_toggle_button = ttk.Button(controls, text="▶  촬영 시작", style="Action.TButton",
-                                                command=self.toggle_capture)
-        self.capture_toggle_button.pack(side="left", padx=3)
-        self.refresh_button = ttk.Button(controls, text="↻  새로고침", style="Action.TButton",
-                                         command=self.capture_and_refresh)
-        self.refresh_button.pack(side="left", padx=3)
+        self.capture_toggle_button = ttk.Button(
+            controls, text="촬영 시작", style="Start.Action.TButton", command=self.toggle_capture,
+        )
+        self.refresh_button = ttk.Button(
+            controls, text="새로고침", style="Refresh.Action.TButton", command=self.capture_and_refresh,
+        )
         self.operating_log_button = ttk.Button(
-            controls, text="▤  운영 로그", style="Action.TButton",
-            command=self.open_operating_log,
+            controls, text="운영 로그", style="Log.Action.TButton", command=self.open_operating_log,
         )
-        self.operating_log_button.pack(side="left", padx=3)
         self.settings_button = ttk.Button(
-            controls, text="⚙  환경설정", style="Action.TButton",
-            command=self.open_settings,
+            controls, text="환경설정", style="Settings.Action.TButton", command=self.open_settings,
         )
-        self.settings_button.pack(side="left", padx=3)
+        grid_button_row(controls, (
+            self.capture_toggle_button, self.refresh_button,
+            self.operating_log_button, self.settings_button,
+        ))
 
     def _build_carousel_navigation(self, parent):
         navigation = tk.Frame(parent, bg=COLORS["bg"])
-        navigation.grid(row=2, column=0, sticky="ew", pady=(2, 6))
-        self.alert_history_button = tk.Button(
-            navigation,
-            text="미확인 알림  0건",
-            command=self.open_alert_history,
-            bg=COLORS["panel"], fg=COLORS["muted"],
-            activebackground=COLORS["blue"], activeforeground="white",
-            relief="flat", bd=0, padx=22, pady=9,
-            font=("맑은 고딕", 10, "bold"), cursor="hand2",
+        navigation.grid(row=2, column=0, sticky="w", pady=(2, 6))
+        self.alert_history_button = ttk.Button(
+            navigation, text="미확인 알림 0건", command=self.open_alert_history,
+            style="Nav.TButton", cursor="hand2",
         )
-        self.alert_history_button.pack(side="left", padx=(0, 5))
-        self.trend_toggle_button = tk.Button(
-            navigation,
-            text="온도 추이",
-            command=self._toggle_temperature_trend,
-            bg=COLORS["panel"], fg=COLORS["muted"],
-            activebackground=COLORS["blue"], activeforeground="white",
-            relief="flat", bd=0, padx=22, pady=9,
-            font=("맑은 고딕", 10, "bold"), cursor="hand2",
+        self.trend_toggle_button = ttk.Button(
+            navigation, text="온도 추이", command=self._toggle_temperature_trend,
+            style="Nav.TButton", cursor="hand2",
         )
-        self.trend_toggle_button.pack(side="left", padx=(0, 5))
+        grid_button_row(navigation, (self.alert_history_button, self.trend_toggle_button))
 
     def _toggle_temperature_trend(self):
         self._set_carousel_expanded(not self.carousel_expanded)
@@ -475,11 +465,7 @@ class ProductDashboard:
         self.root.after_idle(self._redraw_dashboard_content)
 
     def _update_carousel_navigation(self):
-        self.trend_toggle_button.configure(
-            bg=COLORS["blue"] if self.carousel_expanded else COLORS["panel"],
-            fg="white" if self.carousel_expanded else COLORS["muted"],
-            relief="sunken" if self.carousel_expanded else "flat",
-        )
+        self.trend_toggle_button.state(["selected"] if self.carousel_expanded else ["!selected"])
 
     def _redraw_dashboard_content(self):
         self._schedule_dashboard_image_render("visual")
@@ -590,7 +576,7 @@ class ProductDashboard:
 
         pending = [event for event in recent if event["action"] == "확인 필요"]
         if hasattr(self, "alert_history_button"):
-            self.alert_history_button.configure(text=f"미확인 알림  {len(pending)}건")
+            self.alert_history_button.configure(text=f"미확인 알림 {len(pending)}건")
 
         tree = self.alert_tree
         if tree is None:
@@ -650,9 +636,7 @@ class ProductDashboard:
         win.minsize(760, 420)
         win.transient(self.root)
         self.alert_window = win
-        self.alert_history_button.configure(
-            bg=COLORS["blue"], fg="white", relief="sunken",
-        )
+        self.alert_history_button.state(["selected"])
 
         def close_window():
             self.alert_window = None
@@ -660,9 +644,7 @@ class ProductDashboard:
             self.alert_filter_var = None
             self.alert_period_var = None
             self.alert_range_label = None
-            self.alert_history_button.configure(
-                bg=COLORS["panel"], fg=COLORS["muted"], relief="flat",
-            )
+            self.alert_history_button.state(["!selected"])
             win.destroy()
 
         win.protocol("WM_DELETE_WINDOW", close_window)
@@ -731,17 +713,16 @@ class ProductDashboard:
         self.alert_tree = tree
 
         footer = ttk.Frame(win, padding=(12, 6, 12, 12))
-        footer.pack(fill="x")
+        footer.pack(side="bottom", fill="x", before=table_frame)
         self.alert_range_label = ttk.Label(
             footer,
-            text=f"조회 범위: 현재 시각 기준 최근 {current_period}",
-            foreground=COLORS["muted"],
+            text=f"최근 {current_period}",
+            foreground="#59636d",
         )
         self.alert_range_label.pack(side="left")
         ttk.Button(
             footer,
-            text="선택 알림 확인 처리",
-            style="Action.TButton",
+            text="확인 완료로 표시",
             command=self._acknowledge_selected_alert,
         ).pack(side="right")
 
@@ -1067,7 +1048,8 @@ class ProductDashboard:
             self.trend_canvas.delete("trend_tooltip")
 
     def _set_system_state(self, text, color):
-        self.header_state.configure(text=f"● {text}", fg=color)
+        self.header_state.configure(text=text, fg=color,
+                                    image=icon_image(self.header_state, "status", STATUS_FONT, color))
 
     def _check_connection_async(self, resume_on_success=False):
         capture = getattr(self, "capture", None)
@@ -1160,7 +1142,7 @@ class ProductDashboard:
                 else result.get("error_kind") or "응답 없음"
             )
             self._add_operating_log("연결", "실패", f"카메라 {self.cfg.camera.ip} · {detail}")
-            self.capture_toggle_button.configure(text="▶  촬영 시작", state="normal")
+            self.capture_toggle_button.configure(state="normal", text="촬영 시작", style="Start.Action.TButton")
             self._schedule_connection_retry()
         self._update_connection_stability_display()
         self._update_metric_text()
@@ -1171,7 +1153,7 @@ class ProductDashboard:
         if self._stopping_capture is not None:
             self._restart_after_capture_stop = True
             self.capture_toggle_button.configure(
-                text="이전 촬영 종료 대기...",
+                text="이전 촬영 종료 대기", style="Action.TButton",
                 state="disabled",
             )
             return
@@ -1187,7 +1169,7 @@ class ProductDashboard:
         if self.monitoring or self.lifecycle != "running":
             return
         self.monitoring = True
-        self.capture_toggle_button.configure(text="■  촬영 정지", state="normal")
+        self.capture_toggle_button.configure(state="normal", text="촬영 정지", style="Stop.Action.TButton")
 
         def _on_elevated(max_temp: float, threshold: float) -> None:
             self._post_to_ui(
@@ -1225,7 +1207,7 @@ class ProductDashboard:
             self.stop_monitoring()
         else:
             self._set_system_state("연결 확인 중", COLORS["orange"])
-            self.capture_toggle_button.configure(text="연결 확인 중...", state="disabled")
+            self.capture_toggle_button.configure(text="연결 확인 중", style="Action.TButton", state="disabled")
             self._add_operating_log("캡처", "시작", "촬영 시작 전 카메라 응답 확인")
             self._check_connection_async(resume_on_success=True)
 
@@ -1248,7 +1230,7 @@ class ProductDashboard:
             capture.request_stop()
             self._stopping_capture = capture
             self._wait_for_capture_stop(capture, restart=False)
-        self.capture_toggle_button.configure(text="▶  촬영 시작")
+        self.capture_toggle_button.configure(text="촬영 시작", style="Start.Action.TButton")
         self._set_system_state("촬영 정지", COLORS["orange"])
         self._add_operating_log("캡처", "성공", "사용자가 촬영을 정지함")
 
@@ -1266,10 +1248,10 @@ class ProductDashboard:
             should_restart = restart or self._restart_after_capture_stop
             self._restart_after_capture_stop = False
             if should_restart and not self.capture_paused_by_user:
-                self.capture_toggle_button.configure(text="▶  촬영 시작", state="normal")
+                self.capture_toggle_button.configure(state="normal", text="촬영 시작", style="Start.Action.TButton")
                 self.start_monitoring()
             elif self.lifecycle == "running":
-                self.capture_toggle_button.configure(text="▶  촬영 시작", state="normal")
+                self.capture_toggle_button.configure(state="normal", text="촬영 시작", style="Start.Action.TButton")
             return
         try:
             self.root.after(100, lambda: self._wait_for_capture_stop(capture, restart=restart))
@@ -1392,7 +1374,7 @@ class ProductDashboard:
             capture.request_stop()
             self._stopping_capture = capture
             self._wait_for_capture_stop(capture, restart=False)
-        self.capture_toggle_button.configure(text="GigE 점검 필요", state="normal")
+        self.capture_toggle_button.configure(text="GigE 점검 필요", style="Action.TButton", state="normal")
         self._set_system_state("GigE 필수 프로브 장애 · 수집 정지", COLORS["red"])
         self._add_operating_log("GigE", "차단", reason)
         if not self._gige_failure_announced:
@@ -1626,7 +1608,7 @@ class ProductDashboard:
         if not self.monitoring or capture is None or not capture.running:
             messagebox.showinfo(
                 "새로고침",
-                "촬영이 정지되어 있습니다. 촬영 시작 후 다시 시도하세요.",
+                "촬영 정지 상태입니다. 먼저 촬영을 시작하세요.",
                 parent=self.root,
             )
             return
@@ -1635,7 +1617,7 @@ class ProductDashboard:
             self.root.after_cancel(self.timer_id)
             self.timer_id = None
         self._manual_capture_running = True
-        self.refresh_button.configure(text="촬영 중...", state="disabled")
+        self.refresh_button.configure(text="촬영 중", style="Action.TButton", state="disabled")
         self._add_operating_log("캡처", "시작", "새로고침 버튼으로 즉시 촬영 요청")
         generation = self._settings_generation
         self._analysis_executor.submit(self._run_capture_refresh_worker, capture, generation)
@@ -1675,7 +1657,7 @@ class ProductDashboard:
         self._manual_capture_running = False
         if self.lifecycle != "running":
             return
-        self.refresh_button.configure(text="↻  새로고침", state="normal")
+        self.refresh_button.configure(state="normal", text="새로고침", style="Refresh.Action.TButton")
         self._schedule_refresh(self.REFRESH_SECONDS * 1000)
 
     def _schedule_analysis(self):
@@ -1925,20 +1907,20 @@ class ProductDashboard:
         container.pack(fill="both", expand=True)
         tk.Label(
             container,
-            text="⚠  위험 온도 감지",
-            bg="#2a1010", fg="#ff5a5a",
-            font=("맑은 고딕", 18, "bold"),
+            text="위험 온도 감지", bg="#2a1010", fg="#ff5a5a", font=ALERT_TITLE_FONT,
+            image=icon_image(container, "warning", ALERT_TITLE_FONT, "#ff5a5a"),
+            compound="left", padx=ICON_GAP,
         ).pack(anchor="w")
         tk.Label(
             container,
-            text=f"{roi_name}의 온도가 위험 수준에 도달했습니다.",
+            text=f"감지 영역 · {roi_name}",
             bg="#2a1010", fg="white",
-            font=("맑은 고딕", 12, "bold"),
+            font=("맑은 고딕", 12, "bold"), wraplength=480, justify="left",
         ).pack(anchor="w", pady=(14, 12))
         details = (
-            f"현재 최고온도   {current_temp:.1f}°C\n"
-            f"위험 기준온도   {critical_temp:.1f}°C\n"
-            f"감지 시각       {captured_at:%Y-%m-%d %H:%M:%S}"
+            f"현재 최대 온도 {current_temp:.1f}°C\n"
+            f"위험 기준 온도 {critical_temp:.1f}°C\n"
+            f"감지 시각 {captured_at:%Y-%m-%d %H:%M:%S}"
         )
         tk.Label(
             container,
@@ -2169,7 +2151,7 @@ class ProductDashboard:
         win = getattr(self, "operating_log_window", None)
         self._clear_operating_log_references(win)
         try:
-            self.operating_log_button.configure(style="Action.TButton")
+            self.operating_log_button.state(["!selected"])
         except (AttributeError, tk.TclError):
             pass
         if win is not None:
@@ -2217,7 +2199,7 @@ class ProductDashboard:
         if self.operating_log_window:
             try:
                 if self.operating_log_window.winfo_exists():
-                    self.operating_log_button.configure(style="Active.Action.TButton")
+                    self.operating_log_button.state(["selected"])
                     self.operating_log_window.deiconify()
                     self.operating_log_window.lift()
                     self.operating_log_window.focus_force()
@@ -2231,7 +2213,7 @@ class ProductDashboard:
             existing = self.root.nametowidget(".operating_log")
             if existing.winfo_exists():
                 self.operating_log_window = existing
-                self.operating_log_button.configure(style="Active.Action.TButton")
+                self.operating_log_button.state(["selected"])
                 existing.deiconify()
                 existing.lift()
                 existing.focus_force()
@@ -2244,7 +2226,7 @@ class ProductDashboard:
             win = tk.Toplevel(self.root, name="operating_log")
             win.title("운영 로그"); win.geometry("920x520"); win.transient(self.root)
             self.operating_log_window = win
-            self.operating_log_button.configure(style="Active.Action.TButton")
+            self.operating_log_button.state(["selected"])
         finally:
             self._operating_log_opening = False
 
@@ -2255,7 +2237,9 @@ class ProductDashboard:
             text=self._operating_log_summary_text(),
             font=("맑은 고딕",10,"bold"),
         )
-        summary_label.pack(anchor="w")
+        summary_label.configure(anchor="w", justify="left")
+        summary_label.pack(fill="x")
+        wrap_to_width(summary_label)
         self.operating_log_summary_label = summary_label
         frame = ttk.LabelFrame(win, text="시간순 기록", padding=8); frame.pack(fill="both", expand=True, padx=12, pady=(6,12))
         columns = ("time", "category", "result", "detail")
@@ -2485,7 +2469,7 @@ class ProductDashboard:
         if self.settings_dialog:
             try:
                 if self.settings_dialog.win.winfo_exists():
-                    self.settings_button.configure(style="Active.Action.TButton")
+                    self.settings_button.state(["selected"])
                     self.settings_dialog.win.deiconify()
                     self.settings_dialog.win.lift()
                     self.settings_dialog.win.focus_force()
@@ -2494,7 +2478,7 @@ class ProductDashboard:
                 pass
             self.settings_dialog = None
         self.settings_dialog = SettingsDialog(self)
-        self.settings_button.configure(style="Active.Action.TButton")
+        self.settings_button.state(["selected"])
 
     def apply_saved_settings_immediately(self):
         """Apply saved thresholds and runtime settings without waiting for the timer."""
@@ -2570,6 +2554,8 @@ class ProductDashboard:
 
 class SettingsDialog:
     def __init__(self, dashboard: ProductDashboard):
+        from .tk_controls import grid_button_row
+
         self.d = dashboard
         self.win = tk.Toplevel(dashboard.root)
         self.win.title("환경설정")
@@ -2585,9 +2571,11 @@ class SettingsDialog:
         self._tool_window_titles: tuple[str, ...] = ()
         self._tool_guard_window: Optional[tk.Toplevel] = None
         buttons = ttk.Frame(self.win)
-        buttons.pack(side="bottom", fill="x", padx=14, pady=(0, 14))
-        ttk.Button(buttons, text="취소", command=self.close).pack(side="right", padx=4)
-        ttk.Button(buttons, text="저장", style="Action.TButton", command=self.save).pack(side="right", padx=4)
+        buttons.pack(side="bottom", anchor="e", padx=14, pady=(0, 14))
+        grid_button_row(buttons, (
+            ttk.Button(buttons, text="저장", command=self.save),
+            ttk.Button(buttons, text="취소", command=self.close),
+        ))
 
         viewport = ttk.Frame(self.win)
         viewport.pack(fill="both", expand=True, padx=14, pady=(14, 8))
@@ -2633,11 +2621,11 @@ class SettingsDialog:
                 variable=self.backend_enabled,
             ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 4))
         self.roi_button = ttk.Button(
-            self._roi_settings, text="가시광 이미지에서 ROI 설정", command=self.open_roi_editor,
+            self._roi_settings, text="가시광 ROI 설정", style="Tool.TButton", command=self.open_roi_editor,
         )
         self.roi_button.pack(fill="x", pady=(0, 6))
         self.calibration_button = ttk.Button(
-            self._roi_settings, text="Thermal-RGB 위치 보정", command=self.open_calibration,
+            self._roi_settings, text="열화상·가시광 위치 보정", style="Tool.TButton", command=self.open_calibration,
         )
         self.calibration_button.pack(fill="x")
         self._field(self._temperature_settings, "정상 기준 온도(°C)", self.baseline, 0, width=8)
@@ -2708,7 +2696,10 @@ class SettingsDialog:
             pass
 
     def _build_notification_settings(self, parent):
+        from tkinter import font as tkfont
+
         from ..analysis import notifier
+        from .tk_controls import BUTTON_GAP, STATUS_FONT, grid_button_row, icon_label
 
         settings = notifier.get_settings()
         self._notification_login_running = False
@@ -2716,38 +2707,36 @@ class SettingsDialog:
         self.telegram_token = tk.StringVar(value=settings["bot_token"])
         self.telegram_chat_id = tk.StringVar(value=settings["chat_id"])
 
-        self.telegram_status_label = ttk.Label(
-            parent,
-            font=("맑은 고딕", 11, "bold"),
-        )
+        self.telegram_status_label = icon_label(parent, font=STATUS_FONT)
         self.telegram_status_label.pack(anchor="w")
 
-        controls = ttk.Frame(parent)
-        controls.pack(fill="x", pady=(8, 0))
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(8, 0))
+        controls = ttk.Frame(row)
+        controls.pack(anchor="w")
         self.telegram_login_button = ttk.Button(
-            controls,
-            text="로그인",
-            style="Action.TButton",
-            command=self._open_telegram_login_window,
+            controls, text="로그인", style="Telegram.TButton", command=self._open_telegram_login_window,
         )
-        self.telegram_login_button.pack(side="left", padx=(0, 6))
         self.telegram_logout_button = ttk.Button(
-            controls,
-            text="로그아웃",
-            command=self._logout_telegram,
+            controls, text="로그아웃", style="Telegram.TButton", command=self._logout_telegram,
         )
-        self.telegram_logout_button.pack(side="left")
-        self.telegram_toggle_button = tk.Button(
-            controls,
-            command=self._toggle_telegram_delivery,
-            relief="flat",
-            bd=0,
-            padx=18,
-            pady=9,
-            cursor="hand2",
-            font=("맑은 고딕", 10, "bold"),
+        self.telegram_toggle_button = ttk.Button(
+            controls, style="Telegram.TButton", command=self._toggle_telegram_delivery,
         )
-        self.telegram_toggle_button.pack(side="right")
+        buttons = (self.telegram_login_button, self.telegram_logout_button, self.telegram_toggle_button)
+        grid_button_row(controls, buttons)
+
+        style = ttk.Style(row)
+        font = tkfont.Font(root=row, font=style.lookup("Telegram.TButton", "font"))
+        login = self.telegram_login_button
+        horizontal_inset = login.winfo_reqwidth() - font.measure(login.cget("text"))
+
+        def fit_captions(event):
+            # 좁은 창에서는 한 칸의 실제 글자 폭에 맞춰 자동으로 줄을 바꾼다.
+            width = event.width // len(buttons) - BUTTON_GAP - horizontal_inset
+            style.configure("Telegram.TButton", wraplength=max(1, width))
+
+        row.bind("<Configure>", fit_captions)
         self._refresh_telegram_controls()
 
     def _open_telegram_login_window(self):
@@ -2764,13 +2753,13 @@ class SettingsDialog:
 
         win = tk.Toplevel(self.win, name="telegram_login")
         win.title("Telegram 로그인")
-        win.geometry("500x285")
+        win.minsize(500, 285)
         win.resizable(False, False)
         win.transient(self.win)
         win.grab_set()
         win.protocol("WM_DELETE_WINDOW", self._close_telegram_login_window)
         self.telegram_login_window = win
-        self.telegram_login_button.configure(style="Active.Action.TButton")
+        self.telegram_login_button.state(["selected"])
 
         content = ttk.Frame(win, padding=20)
         content.pack(fill="both", expand=True)
@@ -2781,8 +2770,9 @@ class SettingsDialog:
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
         ttk.Label(
             content,
-            text="BotFather에서 발급받은 Token과 알림을 받을 Chat ID를 입력하세요.",
+            text="BotFather의 Bot Token과 알림을 받을 채팅의 Chat ID를 입력하세요.",
             foreground="#59636d",
+            wraplength=440, justify="left",
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 14))
         ttk.Label(content, text="Bot Token", width=12).grid(
             row=2, column=0, sticky="w", padx=(0, 10), pady=7,
@@ -2805,24 +2795,20 @@ class SettingsDialog:
             content,
             text="",
             foreground=COLORS["orange"],
+            wraplength=440, justify="left",
         )
         self.telegram_login_status_label.grid(
             row=4, column=0, columnspan=2, sticky="w", pady=(8, 4),
         )
         buttons = ttk.Frame(content)
         buttons.grid(row=5, column=0, columnspan=2, sticky="e", pady=(6, 0))
-        ttk.Button(
-            buttons,
-            text="취소",
-            command=self._close_telegram_login_window,
-        ).pack(side="right", padx=(6, 0))
         self.telegram_login_submit_button = ttk.Button(
-            buttons,
-            text="로그인",
-            style="Action.TButton",
-            command=self._login_telegram,
+            buttons, text="로그인", command=self._login_telegram,
         )
-        self.telegram_login_submit_button.pack(side="right")
+        grid_button_row(buttons, (
+            self.telegram_login_submit_button,
+            ttk.Button(buttons, text="취소", command=self._close_telegram_login_window),
+        ))
         self.telegram_token_entry.focus_set()
 
     def _close_telegram_login_window(self):
@@ -2830,7 +2816,7 @@ class SettingsDialog:
             return
         win = self.telegram_login_window
         self.telegram_login_window = None
-        self.telegram_login_button.configure(style="Action.TButton")
+        self.telegram_login_button.state(["!selected"])
         if win:
             try:
                 if win.winfo_exists():
@@ -2841,28 +2827,26 @@ class SettingsDialog:
 
     def _refresh_telegram_controls(self):
         from ..analysis import notifier
+        from .tk_controls import STATUS_FONT, icon_image
 
         settings = notifier.get_settings()
         configured = settings["configured"]
         enabled = settings["enabled"] and configured
         if not configured:
-            status_text, status_color = "● 미로그인", COLORS["red"]
+            status_text, status_color = "미로그인", COLORS["red"]
         elif enabled:
-            status_text, status_color = "● 연결됨 · 알림 전송 활성화", COLORS["green"]
+            status_text, status_color = "연결됨 · 알림 전송 켜짐", COLORS["green"]
         else:
-            status_text, status_color = "● 연결됨 · 알림 전송 비활성화", COLORS["orange"]
-        self.telegram_status_label.configure(text=status_text, foreground=status_color)
+            status_text, status_color = "연결됨 · 알림 전송 꺼짐", COLORS["orange"]
+        self.telegram_status_label.configure(
+            text=status_text, foreground=status_color,
+            image=icon_image(self.telegram_status_label, "status", STATUS_FONT, status_color),
+        )
         self.telegram_toggle_button.configure(
-            text="알림 전송 비활성화" if enabled else "알림 전송 활성화",
-            bg=COLORS["green"] if enabled else "#c9ced3",
-            fg="white" if enabled else "#20252a",
-            activebackground=COLORS["green"] if enabled else "#b8bec4",
-            activeforeground="white" if enabled else "#20252a",
+            text="알림 전송 끄기" if enabled else "알림 전송 켜기",
             state="normal" if configured else "disabled",
         )
-        self.telegram_logout_button.configure(
-            state="normal" if configured else "disabled",
-        )
+        self.telegram_logout_button.configure(state="normal" if configured else "disabled")
 
     def _login_telegram(self):
         if self._notification_login_running:
@@ -2879,11 +2863,11 @@ class SettingsDialog:
 
         self._notification_login_running = True
         self.telegram_login_submit_button.configure(
-            text="연결 확인 중...",
+            text="연결 확인 중",
             state="disabled",
         )
         self.telegram_login_status_label.configure(
-            text="Telegram 서버와 연결을 확인하고 있습니다.",
+            text="Telegram 서버 연결 확인 중",
             foreground=COLORS["orange"],
         )
 
@@ -2945,7 +2929,7 @@ class SettingsDialog:
         try:
             notifier.set_enabled(not settings["enabled"], persist=True)
         except RuntimeError as exc:
-            messagebox.showwarning("알림 전송 설정", str(exc), parent=self.win)
+            messagebox.showwarning("알림 전송", str(exc), parent=self.win)
             return
         updated = notifier.get_settings()["enabled"]
         self.d._add_operating_log(
@@ -2963,7 +2947,7 @@ class SettingsDialog:
                 return
             self._close_telegram_login_window()
         self.d.settings_dialog = None
-        self.d.settings_button.configure(style="Action.TButton")
+        self.d.settings_button.state(["!selected"])
         if self.win.winfo_exists():
             self.win.destroy()
 
@@ -3030,19 +3014,15 @@ class SettingsDialog:
             )
             messagebox.showinfo(
                 "작업 진행 중",
-                f"{self._tool_running} 작업이 이미 실행 중입니다.",
+                f"{self._tool_running} 작업이 진행 중입니다.",
                 parent=self.win,
             ) 
             return False
         self._tool_running = tool_name
         self._roi_editor_running = tool_name == "ROI 설정"
         self._calibration_running = tool_name == "캘리브레이션"
-        self.roi_button.configure(
-            style="Active.TButton" if self._roi_editor_running else "TButton"
-        )
-        self.calibration_button.configure(
-            style="Active.TButton" if self._calibration_running else "TButton"
-        )
+        self.roi_button.state(["selected" if self._roi_editor_running else "!selected"])
+        self.calibration_button.state(["selected" if self._calibration_running else "!selected"])
         self.win.update_idletasks()
         self.win.grab_release()
         return True
@@ -3060,8 +3040,8 @@ class SettingsDialog:
         self._tool_window_titles = ()
         self._roi_editor_running = False
         self._calibration_running = False
-        self.roi_button.configure(style="TButton")
-        self.calibration_button.configure(style="TButton")
+        self.roi_button.state(["!selected"])
+        self.calibration_button.state(["!selected"])
         if self.win.winfo_exists():
             self.win.grab_set()
 
