@@ -3,6 +3,7 @@
 .gitattributes text eol=lf
 .gitignore text eol=lf
 *.sh text eol=lf
+scripts/wsl/*.ps1 text eol=crlf
 deployment/bin/* text eol=lf
 packaging/linux/robot-thermal-monitoring text eol=lf
 *.yml text eol=lf

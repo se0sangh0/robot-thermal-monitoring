@@ -426,6 +426,36 @@ CI는 ELF 아키텍처, Python 런타임 import, Xvfb 가상 화면 실행, 기�
 Xvfb GUI smoke test로 기본 실행 여부를 검사합니다. 카메라, Jetson 화면, ExifTool,
 MariaDB 및 장시간 수집은 실제 장비에서 별도 승인해야 합니다.
 
+### WSL에서 전체 테스트 실행
+
+이 브랜치의 `tests/`는 Git에서 제외합니다. 같은 버전의 로컬 테스트 파일을 저장소
+루트의 `tests/`에 복사한 뒤 실행하세요. Ubuntu 24.04에서 Python 3.10과 가상 화면을
+처음 준비할 때는 아래 명령을 사용합니다.
+
+```bash
+sudo apt update
+sudo apt install software-properties-common
+sudo add-apt-repository ppa:deadsnakes/ppa
+sudo apt update
+sudo apt install python3.10 python3.10-venv python3.10-tk xvfb xauth fonts-noto-cjk libimage-exiftool-perl libgl1
+```
+
+Windows PowerShell에서는 저장소 루트에서 실행합니다.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\wsl\run_tests.ps1
+```
+
+WSL 셸에서는 `bash scripts/wsl/run_tests.sh`를 실행합니다. 두 명령 모두 끝에
+`-k "telegram or settings"`처럼 pytest 옵션을 붙일 수 있습니다. Windows에서
+배포판을 지정할 때는 pytest 옵션 앞에 `-Distribution 배포판이름`을 붙입니다.
+
+처음 실행할 때 `~/.venvs/thermoguard-test`에 공장 제약 버전으로 의존성을 설치합니다.
+제약 설치가 실패하면 `requirements.txt`와 pytest로 설치하고 기준선 점검 결과를 출력합니다.
+이후 실행은 같은 가상환경을 재사용합니다. 테스트는 임시 설정·환경 파일과 별도 Xvfb 화면을
+사용하며, 스크립트는 pytest 종료 코드를 반환합니다. 다른 Python 버전으로 비교하려면
+WSL에서 `THERMOGUARD_PYTHON=python3.12 bash scripts/wsl/run_tests.sh`로 실행합니다.
+
 ## 관련 문서
 
 - [아키텍처](ARCHITECTURE.md)
