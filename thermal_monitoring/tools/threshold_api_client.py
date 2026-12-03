@@ -1,4 +1,4 @@
-"""REST API client for keeping ROI threshold profiles ready for measurements."""
+"""Legacy threshold client; the local-settings backend no longer exposes this API."""
 
 from __future__ import annotations
 

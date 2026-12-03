@@ -4,6 +4,7 @@
 .gitignore text eol=lf
 *.sh text eol=lf
 deployment/bin/* text eol=lf
+packaging/linux/robot-thermal-monitoring text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.service text eol=lf

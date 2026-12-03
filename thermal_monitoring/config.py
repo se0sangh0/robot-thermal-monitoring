@@ -13,6 +13,7 @@ malformed, or unsafe configuration is never silently replaced.
 from __future__ import annotations
 
 import ipaddress
+import hashlib
 import json
 import math
 import os
@@ -92,10 +93,11 @@ class CameraConfig:
 @dataclass
 class IdentityConfig:
     camera_id: str = "CAM-01"
-    robot_id: str = "Robot-01"
+    robot_id: str = "ROBOT-01"
     factory_name: str = ""
     line_name: str = ""
     robot_name: str = ""
+    # Retained only to read existing config files; DB history uses local names.
     factory_id: int | None = None
     line_id: int | None = None
     db_robot_id: int | None = None
@@ -111,7 +113,7 @@ class RoiEntry:
     y1: int = 0
     x2: int = 640
     y2: int = 480
-    db_roi_id: int | None = None
+    db_roi_id: int | None = None  # legacy config compatibility; not used for history
 
 
 @dataclass
@@ -169,8 +171,7 @@ class BackendConfig:
     """thermal_monitoring ↔ Backend API connection settings."""
 
     url: str = "http://127.0.0.1:8000"
-    # A generated configuration must never start posting to a production
-    # backend until the site has explicitly supplied its database identity.
+    # A generated configuration does not enable backend storage automatically.
     enabled: bool = False
     timeout_sec: float = 5.0
 
@@ -329,10 +330,15 @@ def _validate_strict_raw_schema(raw: object) -> dict:
         "backend": BackendConfig,
     }
     for section, dc in section_types.items():
+        legacy_ids = (
+            {"factory_id", "line_id", "db_robot_id", "db_camera_id"}
+            if section == "identity" else set()
+        )
         _validate_complete_mapping(
             top_level[section],
             section,
             _dataclass_field_names(dc),
+            optional_keys=legacy_ids,
         )
 
     roi_entries = top_level["roi"]["rois"]
@@ -344,6 +350,7 @@ def _validate_strict_raw_schema(raw: object) -> dict:
             entry,
             f"roi.rois[{index}]",
             roi_keys,
+            optional_keys={"db_roi_id"},
         )
     return top_level
 
@@ -516,6 +523,26 @@ def _require_nonempty_string(value: object, name: str) -> str:
     return value.strip()
 
 
+def _validate_history_identity(value: object, name: str) -> str:
+    """Match the identity contract used when measurements are recorded."""
+    stripped = _require_nonempty_string(value, name)
+    if value != stripped:
+        raise ConfigValidationError(f"{name} must not have leading or trailing whitespace")
+    if len(stripped) > 191:
+        raise ConfigValidationError(f"{name} must be at most 191 characters")
+    return stripped
+
+
+def _validate_distinct_roi_names(rois: list[RoiEntry]) -> None:
+    seen_names = set()
+    for index, roi_entry in enumerate(rois):
+        name = _validate_history_identity(roi_entry.name, f"roi.rois[{index}].name")
+        normalized = name.casefold()
+        if normalized in seen_names:
+            raise ConfigValidationError(f"roi.rois[{index}].name duplicates another ROI name")
+        seen_names.add(normalized)
+
+
 def _validate_camera_host(value: object) -> None:
     host = _require_nonempty_string(value, "camera.ip")
     if any(character in host for character in ":/@\\") or any(character.isspace() for character in host):
@@ -550,16 +577,23 @@ def _validate_roi_bounds(
         raise ConfigValidationError(f"{name} must satisfy y1 < y2")
 
 
-def _resolve_dataset_target(value: object, name: str) -> Path:
+def _resolve_dataset_target(
+    value: object,
+    name: str,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+) -> Path:
     candidate = _configured_path(value, name)
-    if not candidate.is_absolute():
-        candidate = PROJECT_ROOT / candidate
-    target = candidate.resolve(strict=False)
+    # Every mutable relative path is anchored beside the selected config.
+    # This matters for the portable Linux package: its executable is under
+    # root-owned /opt while its config and data belong to the desktop user.
+    target = resolve_runtime_path(candidate, config_path=config_path)
 
     protected_roots = {
         Path("/").resolve(),
         Path.home().resolve(),
         PROJECT_ROOT.resolve(),
+        _resolve_config_path(config_path).parent.resolve(),
     }
     if target in protected_roots:
         raise ConfigValidationError(
@@ -675,6 +709,7 @@ def validate_config(
     *,
     collection_mode: bool = False,
     enforce_threshold_order: bool = True,
+    config_path: str | os.PathLike[str] | None = None,
 ) -> None:
     """Validate the invariants required before a factory deployment writes config.
 
@@ -753,9 +788,10 @@ def validate_config(
             f"roi.rois[{index}].db_roi_id",
             maximum=2_147_483_647,
         )
+    _validate_distinct_roi_names(cfg.roi.rois)
 
-    _require_nonempty_string(cfg.identity.camera_id, "identity.camera_id")
-    _require_nonempty_string(cfg.identity.robot_id, "identity.robot_id")
+    _validate_history_identity(cfg.identity.camera_id, "identity.camera_id")
+    _validate_history_identity(cfg.identity.robot_id, "identity.robot_id")
     for field_name in ("factory_name", "line_name", "robot_name"):
         value = getattr(cfg.identity, field_name)
         if not isinstance(value, str):
@@ -816,24 +852,24 @@ def validate_config(
         )
 
     if collection_mode:
-        dataset_target = _configured_path(
-            cfg.paths.dataset_dir, "paths.dataset_dir"
+        dataset_target = resolve_runtime_path(
+            cfg.paths.dataset_dir,
+            config_path=config_path,
         )
-        overlay_target = _configured_path(
-            cfg.paths.overlay_dir, "paths.overlay_dir"
+        overlay_target = resolve_runtime_path(
+            cfg.paths.overlay_dir,
+            config_path=config_path,
         )
-        if not dataset_target.is_absolute():
-            dataset_target = PROJECT_ROOT / dataset_target
-        if not overlay_target.is_absolute():
-            overlay_target = PROJECT_ROOT / overlay_target
-        dataset_target = dataset_target.resolve(strict=False)
-        overlay_target = overlay_target.resolve(strict=False)
     else:
         dataset_target = _resolve_dataset_target(
-            cfg.paths.dataset_dir, "paths.dataset_dir"
+            cfg.paths.dataset_dir,
+            "paths.dataset_dir",
+            config_path=config_path,
         )
         overlay_target = _resolve_dataset_target(
-            cfg.paths.overlay_dir, "paths.overlay_dir"
+            cfg.paths.overlay_dir,
+            "paths.overlay_dir",
+            config_path=config_path,
         )
     if not overlay_target.is_relative_to(dataset_target):
         raise ConfigValidationError("paths.overlay_dir must be inside paths.dataset_dir")
@@ -868,14 +904,6 @@ def validate_config(
         raise ConfigValidationError(
             "backend.url must not contain credentials, query parameters, or fragments"
         )
-    if cfg.backend.enabled:
-        _positive_int(
-            cfg.identity.db_camera_id,
-            "identity.db_camera_id",
-            maximum=2_147_483_647,
-        )
-
-
 # ════════════════════════════════════════════════════════════
 # Load / Save
 # ════════════════════════════════════════════════════════════
@@ -890,13 +918,25 @@ def load_config(
     force_reload: bool = False,
     *,
     strict: bool = False,
+    reject_invalid: bool = False,
+    require_existing: bool = False,
+    allow_legacy_migration: bool = True,
+    cache_result: bool = True,
 ) -> AppConfig:
     """Load unified settings, with optional fail-closed production validation.
 
     ``strict=False`` retains the historical migration/default behavior for
     existing application callers.  ``strict=True`` never writes a replacement
     file: malformed, missing, or unsafe config raises ``ConfigValidationError``
-    and the original file remains untouched.
+    and the original file remains untouched. ``reject_invalid=True`` also
+    preserves an existing malformed file in non-strict collection mode while
+    still allowing a genuinely missing first-run configuration.
+    ``require_existing=True`` prevents later tool reloads from creating a
+    replacement for a file removed after dashboard startup.
+    ``allow_legacy_migration=False`` starts with defaults when no configuration
+    exists and leaves legacy settings untouched.
+    ``cache_result=False`` reads an existing file without changing the active
+    configuration; this read-only mode never creates a missing file.
     """
 
     global _cached_config, _cached_config_path
@@ -919,8 +959,14 @@ def load_config(
             f"path: {approved_factory_path}"
         )
 
+    if (require_existing or not cache_result) and not resolved_path.is_file():
+        raise ConfigValidationError(f"Configuration file does not exist: {resolved_path}")
+
     if (
         not strict
+        and cache_result
+        and not reject_invalid
+        and not require_existing
         and _cached_config is not None
         and _cached_config_path == resolved_path
         and not force_reload
@@ -931,31 +977,39 @@ def load_config(
         try:
             if strict:
                 _validate_strict_config_file_security(requested_path, resolved_path)
-            with resolved_path.open("r", encoding="utf-8") as config_file:
-                raw = (
-                    json.load(config_file, object_pairs_hook=_reject_duplicate_json_keys)
-                    if strict
-                    else json.load(config_file)
-                )
-            cfg = _from_dict(raw, strict=strict)
+            with resolved_path.open("rb") as config_file:
+                source_bytes = config_file.read()
+            source_text = source_bytes.decode("utf-8")
+            raw = (
+                json.loads(source_text, object_pairs_hook=_reject_duplicate_json_keys)
+                    if strict or reject_invalid or require_existing or not cache_result
+                else json.loads(source_text)
+            )
+            validate_existing = strict or reject_invalid or require_existing or not cache_result
+            cfg = _from_dict(raw, strict=validate_existing)
             if strict:
-                validate_config(cfg)
-            _cached_config = cfg
-            _cached_config_path = resolved_path
+                validate_config(cfg, config_path=resolved_path)
+            elif validate_existing:
+                validate_config(cfg, collection_mode=True, config_path=resolved_path)
+            cfg._source_config_path = resolved_path
+            cfg._source_config_hash = hashlib.sha256(source_bytes).hexdigest()
+            if cache_result:
+                _cached_config = cfg
+                _cached_config_path = resolved_path
             return cfg
         except ConfigValidationError:
             # A strict load must report an unsafe file without changing it.
             raise
         except (OSError, json.JSONDecodeError, TypeError, ValueError, AttributeError) as exc:
-            if strict:
+            if strict or reject_invalid or require_existing or not cache_result:
                 raise ConfigValidationError(
-                    f"Failed to read strict configuration {resolved_path}: {exc}"
+                    f"Failed to read configuration {resolved_path}: {exc}"
                 ) from exc
             print(f"[config] WARNING: Failed to parse {resolved_path}: {exc}")
             print("[config] Falling back to defaults + migration")
-    elif strict:
+    elif strict or require_existing or not cache_result:
         raise ConfigValidationError(
-            f"Strict configuration file does not exist: {resolved_path}"
+            f"Configuration file does not exist: {resolved_path}"
         )
 
     # Missing or non-strict malformed config: retain historic defaults/migration.
@@ -963,7 +1017,7 @@ def load_config(
     old_roi_path, old_exp_path = _legacy_paths(resolved_path)
     migrated = False
 
-    if old_roi_path.is_file():
+    if allow_legacy_migration and old_roi_path.is_file():
         try:
             with old_roi_path.open("r", encoding="utf-8") as legacy_file:
                 old = json.load(legacy_file)
@@ -980,7 +1034,7 @@ def load_config(
         except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             print(f"[config] WARNING: Failed to migrate {old_roi_path}: {exc}")
 
-    if old_exp_path.is_file():
+    if allow_legacy_migration and old_exp_path.is_file():
         try:
             with old_exp_path.open("r", encoding="utf-8") as legacy_file:
                 old = json.load(legacy_file)
@@ -1022,9 +1076,28 @@ def _fsync_directory(directory: Path) -> None:
         os.close(directory_fd)
 
 
+def require_approved_config(candidate: AppConfig, approved: AppConfig | None) -> None:
+    """Refuse tool operations when the file differs from the running config."""
+    if approved is None:
+        return
+    approved_path = getattr(approved, "_source_config_path", None)
+    approved_hash = getattr(approved, "_source_config_hash", None)
+    if (
+        approved_path is None
+        or approved_hash is None
+        or approved_path != getattr(candidate, "_source_config_path", None)
+        or approved_hash != getattr(candidate, "_source_config_hash", None)
+    ):
+        raise ConfigValidationError(
+            "실행 중 설정과 저장된 설정이 다릅니다. 프로그램을 다시 열어 설정을 확인하세요."
+        )
+
+
 def _save_config_atomic(
     cfg: AppConfig,
     config_path: str | os.PathLike[str] | None = None,
+    *,
+    require_unchanged: bool = False,
 ) -> None:
     global _cached_config, _cached_config_path
     target = _resolve_config_path(config_path)
@@ -1051,8 +1124,24 @@ def _save_config_atomic(
             config_file.write("\n")
             config_file.flush()
             os.fsync(config_file.fileno())
+        new_hash = hashlib.sha256(temporary_path.read_bytes()).hexdigest()
+        if require_unchanged:
+            original_path = getattr(cfg, "_source_config_path", None)
+            original_hash = getattr(cfg, "_source_config_hash", None)
+            try:
+                current_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+            except OSError as exc:
+                raise ConfigValidationError(
+                    "설정 파일이 없어졌거나 읽을 수 없어 저장하지 않았습니다."
+                ) from exc
+            if original_path != target or original_hash != current_hash:
+                raise ConfigValidationError(
+                    "설정 파일이 다른 곳에서 변경되어 저장하지 않았습니다. 다시 열어 확인하세요."
+                )
         os.replace(temporary_path, target)
         _fsync_directory(target_parent)
+        cfg._source_config_path = target
+        cfg._source_config_hash = new_hash
         # Keep all lazy analysis helpers on the same configuration object as
         # the dashboard after an approved Settings save.  Without this, those
         # helpers can keep a stale cached threshold/path while the UI reports
@@ -1073,20 +1162,20 @@ def save_config(
 ) -> None:
     """Strictly validate and atomically persist a factory configuration."""
 
-    validate_config(cfg)
+    validate_config(cfg, config_path=config_path)
     _save_config_atomic(cfg, config_path)
 
 
 def save_collection_config(
     cfg: AppConfig,
     config_path: str | os.PathLike[str] | None = None,
+    *,
+    require_unchanged: bool = False,
 ) -> None:
     """Atomically persist supervised collection settings as mode 0600.
 
-    Collection tools may update ROI/calibration metadata while preserving an
-    older site's equal warning/critical deltas or mount-root dataset.  Validate
-    all numeric/type/ROI invariants, but leave threshold ordering to the
-    Settings dialog that actually edits those values.
+    Collection tools may use a mount-root dataset, but the saved thresholds
+    must follow the same ordering used by analysis and recorded measurements.
     """
 
     if not isinstance(cfg, AppConfig):
@@ -1102,8 +1191,10 @@ def save_collection_config(
         maximum=10_000,
     )
     _finite_number(cfg.roi.baseline_temp, "roi.baseline_temp")
-    _positive_number(cfg.roi.warning_delta, "roi.warning_delta", maximum=1_000)
-    _positive_number(cfg.roi.critical_delta, "roi.critical_delta", maximum=1_000)
+    warning_delta = _positive_number(cfg.roi.warning_delta, "roi.warning_delta", maximum=1_000)
+    critical_delta = _positive_number(cfg.roi.critical_delta, "roi.critical_delta", maximum=1_000)
+    if warning_delta >= critical_delta:
+        raise ConfigValidationError("roi must satisfy 0 < warning_delta < critical_delta")
     _validate_roi_bounds(cfg.roi, "roi", width=width, height=height)
     if not isinstance(cfg.roi.rois, list):
         raise ConfigValidationError("roi.rois must be a list")
@@ -1117,13 +1208,16 @@ def save_collection_config(
             width=width,
             height=height,
         )
+    _validate_distinct_roi_names(cfg.roi.rois)
+    _validate_history_identity(cfg.identity.camera_id, "identity.camera_id")
+    _validate_history_identity(cfg.identity.robot_id, "identity.robot_id")
     try:
         json.dumps(asdict(cfg), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ConfigValidationError(
             f"collection configuration is not safely serializable: {exc}"
         ) from exc
-    _save_config_atomic(cfg, config_path)
+    _save_config_atomic(cfg, config_path, require_unchanged=require_unchanged)
 
 
 def reset_cache() -> None:

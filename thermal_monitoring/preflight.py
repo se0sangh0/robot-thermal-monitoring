@@ -62,18 +62,25 @@ def _check(name: str, condition: bool, detail: str, *, error: bool = True) -> Ch
     return Check(name, "error" if error else "warning", detail)
 
 
-def _dataset_path(cfg: AppConfig) -> Path:
-    value = Path(os.path.expanduser(os.path.expandvars(cfg.paths.dataset_dir)))
-    return (PROJECT_ROOT / value).resolve() if not value.is_absolute() else value.resolve()
+def _dataset_path(
+    cfg: AppConfig,
+    config_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    return resolve_runtime_path(cfg.paths.dataset_dir, config_path=config_path)
 
 
-def _homography_path(cfg: AppConfig) -> Path:
-    return resolve_runtime_path(cfg.paths.homography_path)
+def _homography_path(
+    cfg: AppConfig,
+    config_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    return resolve_runtime_path(cfg.paths.homography_path, config_path=config_path)
 
 
-def _overlay_path(cfg: AppConfig) -> Path:
-    value = Path(os.path.expanduser(os.path.expandvars(cfg.paths.overlay_dir)))
-    return (PROJECT_ROOT / value).resolve() if not value.is_absolute() else value.resolve()
+def _overlay_path(
+    cfg: AppConfig,
+    config_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    return resolve_runtime_path(cfg.paths.overlay_dir, config_path=config_path)
 
 
 def _camera_image_url(camera_ip: str) -> str:
@@ -200,12 +207,15 @@ def _check_legacy_collector_service() -> Check:
     )
 
 
-def _check_storage(cfg: AppConfig) -> list[Check]:
-    dataset = _dataset_path(cfg)
+def _check_storage(
+    cfg: AppConfig,
+    config_path: str | os.PathLike[str] | None = None,
+) -> list[Check]:
+    dataset = _dataset_path(cfg, config_path)
     parent = dataset.parent
-    overlay = _overlay_path(cfg)
+    overlay = _overlay_path(cfg, config_path)
     overlay_parent = overlay.parent
-    homography = _homography_path(cfg)
+    homography = _homography_path(cfg, config_path)
     homography_parent = homography.parent
     overlay_ready = overlay.is_dir() and os.access(overlay, os.W_OK | os.X_OK)
     overlay_creatable = (
@@ -320,6 +330,33 @@ def _check_dashboard_lock() -> Check:
     )
 
 
+def _check_schema_baseline() -> Check:
+    """Block factory launch when the schema fingerprint baseline is missing."""
+    if not factory_mode_enabled():
+        return Check("backend:schema-baseline", "ok", "not enforced outside factory mode")
+
+    manifest_path = PROJECT_ROOT / "backend" / "schema_manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        fingerprint = manifest["schema_fingerprint"]
+        value = fingerprint["value"]
+        valid = (
+            fingerprint["algorithm"] == "sha256"
+            and fingerprint["normalization"] == "show_create_table_v1"
+            and isinstance(value, str)
+            and len(value) == 64
+            and all(character in "0123456789abcdef" for character in value)
+        )
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+        valid = False
+    return _check(
+        "backend:schema-baseline",
+        valid,
+        "baseline present; verify DB fingerprint separately"
+        if valid else "schema fingerprint is missing or invalid",
+    )
+
+
 def _check_online(cfg: AppConfig) -> list[Check]:
     timeout = min(10.0, max(1.0, float(cfg.backend.timeout_sec)))
     checks: list[Check] = []
@@ -335,17 +372,20 @@ def _check_online(cfg: AppConfig) -> list[Check]:
     except requests.RequestException as exc:
         checks.append(Check("camera:http", "error", f"{type(exc).__name__}"))
 
-    try:
-        readiness = requests.get(f"{cfg.backend.url.rstrip('/')}/api/ready", timeout=timeout)
-        checks.append(
-            _check(
-                "backend:ready",
-                readiness.status_code == 200,
-                f"HTTP {readiness.status_code}",
+    if cfg.backend.enabled:
+        try:
+            readiness = requests.get(f"{cfg.backend.url.rstrip('/')}/api/ready", timeout=timeout)
+            checks.append(
+                _check(
+                    "backend:ready",
+                    readiness.status_code == 200,
+                    f"HTTP {readiness.status_code}",
+                )
             )
-        )
-    except requests.RequestException as exc:
-        checks.append(Check("backend:ready", "error", f"{type(exc).__name__}"))
+        except requests.RequestException as exc:
+            checks.append(Check("backend:ready", "error", f"{type(exc).__name__}"))
+    else:
+        checks.append(Check("backend:ready", "ok", "skipped; DB storage disabled"))
     return checks
 
 
@@ -370,9 +410,13 @@ def run_preflight(
     checks = [Check("configuration", "ok", "strict validation passed")]
     checks.append(_check_atomic_replace_parent("configuration:parent", selected_config_path))
     checks.extend(_check_runtime_dependencies(cfg))
-    checks.extend(_check_storage(cfg))
+    checks.extend(_check_storage(cfg, selected_config_path))
     checks.extend(_check_dashboard_runtime_paths())
     checks.append(_check_dashboard_lock())
+    if cfg.backend.enabled:
+        checks.append(_check_schema_baseline())
+    else:
+        checks.append(Check("backend:schema-baseline", "ok", "skipped; DB storage disabled"))
     checks.append(_check_legacy_collector_service())
     if online:
         checks.extend(_check_online(cfg))

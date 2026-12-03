@@ -104,6 +104,7 @@ def _prepare_canvas(
     homography: np.ndarray | None = None,
     display_width: int = DISPLAY_W,
     display_height: int = DISPLAY_H,
+    thermal_image: np.ndarray | None = None,
 ) -> tuple[np.ndarray, tuple, float, float]:
     """
     오버레이 대상 이미지와 ROI 박스 좌표를 준비.
@@ -127,7 +128,7 @@ def _prepare_canvas(
             homography = None
 
     if homography is None or canvas is None:
-        canvas = cv2.imread(thermal_jpg_path)
+        canvas = thermal_image.copy() if thermal_image is not None else cv2.imread(thermal_jpg_path)
         if canvas is None:
             raise FileNotFoundError(f"Cannot read thermal image: {thermal_jpg_path}")
         thermal_h, thermal_w = canvas.shape[:2]
@@ -280,6 +281,9 @@ def create_overlay(
     hotspot_centroids: list | None = None,
     roi_bounds_list: list[tuple] | None = None,
     roi_names: list[str] | None = None,
+    *,
+    runtime_paths: tuple[str, str, int, int] | None = None,
+    thermal_image: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     오버레이 이미지 생성.
@@ -287,7 +291,7 @@ def create_overlay(
     roi_bounds_list가 제공되면 모든 ROI 박스를 그립니다.
     roi_names가 제공되면 각 박스에 이름 라벨을 표시합니다.
     """
-    homography_path, _overlay_dir, display_width, display_height = _runtime_paths()
+    homography_path, _overlay_dir, display_width, display_height = runtime_paths or _runtime_paths()
     if homography is None:
         homography = _load_homography(homography_path)
         if homography is not None:
@@ -306,6 +310,7 @@ def create_overlay(
         homography,
         display_width,
         display_height,
+        thermal_image,
     )
 
     # 호모그래피 사용 시 핫스팟 좌표도 visual 좌표계로 변환

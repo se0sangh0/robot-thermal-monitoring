@@ -1,7 +1,8 @@
 # 로봇 열화상 모니터링 factory candidate constraint baseline
 #
 # Observation basis (2026-08-13): CPython 3.10.12 on Linux x86_64.  Backend
-# packages were read from Project_hotspot/backend/venv; Dashboard packages
+# packages were read from the then-current Project_hotspot/backend/venv;
+# the source directory is now backend/. Dashboard packages
 # were read from the Python environment used by the repository test command
 # with that backend site-packages directory first on PYTHONPATH.
 #

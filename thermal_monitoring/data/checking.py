@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 
 from ..capture.thermal_utils import extract_from_jpeg
-from ..config import load_config
+from ..config import load_config, resolve_runtime_path
 from ..logger import get_logger
 
 _logger = get_logger("data.checking")
@@ -69,7 +69,7 @@ def run_check(
     result = CheckResult()
 
     if save_dir is None:
-        save_dir = load_config().paths.dataset_dir
+        save_dir = str(resolve_runtime_path(load_config().paths.dataset_dir))
 
     if not os.path.isdir(save_dir):
         _log(f"'{save_dir}' folder not found.", log_callback, result.messages)

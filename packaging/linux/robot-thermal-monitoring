@@ -1,25 +1,29 @@
 #!/bin/sh
 # Per-user launcher installed by the portable .deb package.
 set -eu
+umask 077
 
 CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
 STATE_HOME=${XDG_STATE_HOME:-"$HOME/.local/state"}
-CANONICAL_CONFIG_HOME="$CONFIG_HOME/robot-thermal-monitoring"
-CANONICAL_STATE_HOME="$STATE_HOME/robot-thermal-monitoring"
-LEGACY_CONFIG_HOME="$CONFIG_HOME/thermoguard"
-LEGACY_STATE_HOME="$STATE_HOME/thermoguard"
 
-# Do not strand data created by package versions <= 1.0.1. Existing users keep
-# their legacy state location until they explicitly migrate it; fresh installs
-# use the official application slug.
-if [ ! -e "$CANONICAL_CONFIG_HOME/config.json" ] && \
-   [ -f "$LEGACY_CONFIG_HOME/config.json" ]; then
-    RUNTIME_CONFIG_HOME=$LEGACY_CONFIG_HOME
-    RUNTIME_STATE_HOME=$LEGACY_STATE_HOME
-else
-    RUNTIME_CONFIG_HOME=$CANONICAL_CONFIG_HOME
-    RUNTIME_STATE_HOME=$CANONICAL_STATE_HOME
-fi
+case "$CONFIG_HOME" in
+    /*) ;;
+    *)
+        echo "XDG_CONFIG_HOME must be an absolute path: $CONFIG_HOME" >&2
+        exit 2
+        ;;
+esac
+case "$STATE_HOME" in
+    /*) ;;
+    *)
+        echo "XDG_STATE_HOME must be an absolute path: $STATE_HOME" >&2
+        exit 2
+        ;;
+esac
+# Version 2 starts with its own settings and state. Previous files remain in
+# their existing locations and are not imported by this launcher.
+RUNTIME_CONFIG_HOME="$CONFIG_HOME/robot-thermal-monitoring-v2"
+RUNTIME_STATE_HOME="$STATE_HOME/robot-thermal-monitoring-v2"
 
 mkdir -p "$RUNTIME_CONFIG_HOME" "$RUNTIME_STATE_HOME/logs"
 chmod 700 \

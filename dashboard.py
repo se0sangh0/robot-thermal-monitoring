@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 import traceback
 
+from thermal_monitoring.runtime_lock import DashboardAlreadyRunningError
+
 
 def _application_root() -> Path:
     if getattr(sys, "frozen", False):
@@ -32,7 +34,16 @@ def _prepare_desktop_environment() -> Path:
 
 def _report_startup_error(root: Path, error: BaseException) -> None:
     details = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-    log_path = root / "logs" / "startup-error.log"
+    configured_log_dir = (
+        os.environ.get("ROBOT_THERMAL_MONITORING_LOG_DIR", "").strip()
+        or os.environ.get("THERMOGUARD_LOG_DIR", "").strip()
+    )
+    log_dir = (
+        Path(os.path.expandvars(os.path.expanduser(configured_log_dir)))
+        if configured_log_dir
+        else root / "logs"
+    )
+    log_path = log_dir / "startup-error.log"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(details, encoding="utf-8")
@@ -61,9 +72,16 @@ def _report_startup_error(root: Path, error: BaseException) -> None:
 def run() -> int:
     root = _prepare_desktop_environment()
     try:
-        from thermal_monitoring.tools.product_dashboard import main
+        from thermal_monitoring.ui.product_dashboard import main
 
         return int(main() or 0)
+    except DashboardAlreadyRunningError as error:
+        print(
+            "로봇 열화상 모니터링이 이미 실행 중입니다. 기존 창을 사용하세요.\n"
+            f"{error}",
+            file=sys.stderr,
+        )
+        return 1
     except Exception as error:
         _report_startup_error(root, error)
         return 1

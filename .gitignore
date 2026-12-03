@@ -2,14 +2,14 @@
 .obsidian/
 .commandcode/
 .DS_Store
-
+tests/
 # Python caches and local environments
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
 venv/
-Project_hotspot/backend/venv/
+backend/venv/
 
 # Runtime state and site-specific/private configuration
 *.env

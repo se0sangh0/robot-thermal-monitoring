@@ -2,7 +2,7 @@
 set -eu
 
 PROJECT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-VERSION=${1:-0.1.0}
+VERSION=${1:-2.0.0}
 
 case "$VERSION" in
     *[!0-9A-Za-z.+~-]*|'')
@@ -86,7 +86,7 @@ Section: utils
 Priority: optional
 Architecture: $ARCH
 Maintainer: 로봇 열화상 모니터링 Project
-Depends: libgl1, libglib2.0-0, libx11-6, libxext6, libxrender1, libxft2, libfontconfig1, libsm6, libice6, libimage-exiftool-perl
+Depends: libgl1, libglib2.0-0, libx11-6, libxext6, libxrender1, libxft2, libfontconfig1, libsm6, libice6, libimage-exiftool-perl, fonts-noto-cjk
 Conflicts: thermoguard-dashboard
 Replaces: thermoguard-dashboard
 Provides: thermoguard-dashboard

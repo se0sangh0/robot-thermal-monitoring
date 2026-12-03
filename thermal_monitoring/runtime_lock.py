@@ -1,4 +1,4 @@
-"""Host-local process lock for the production dashboard.
+"""Crash-safe process locks for factory and user-scoped dashboards.
 
 The dashboard owns a camera, its dataset directory, and the alert path.  A
 PID file alone is not safe here: it can be left behind after a crash.  The
@@ -34,6 +34,8 @@ except ImportError:  # pragma: no cover - exercised only on unsupported hosts
 # compatibility code must contend for the *same* inode; choosing a lock by
 # whichever parent directory exists can split camera ownership.
 DEFAULT_LOCK_PATH = Path("/run/thermoguard/dashboard.lock")
+USER_LOCK_DIRECTORY = "robot-thermal-monitoring"
+USER_LOCK_FILENAME = "dashboard.lock"
 
 
 class DashboardAlreadyRunningError(RuntimeError):
@@ -88,6 +90,107 @@ def default_lock_path() -> Path:
     """
 
     return DEFAULT_LOCK_PATH
+
+
+def _secure_user_runtime_base(path: Path, uid: int) -> bool:
+    """Whether an existing runtime root is a private directory for ``uid``."""
+
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return bool(
+        not stat.S_ISLNK(info.st_mode)
+        and stat.S_ISDIR(info.st_mode)
+        and info.st_uid == uid
+        and not stat.S_IMODE(info.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)
+        and os.access(path, os.R_OK | os.W_OK | os.X_OK)
+    )
+
+
+def _prepare_user_lock_directory(base: Path, uid: int) -> Path:
+    """Create and validate the private directory that owns the user lock."""
+
+    if not base.is_absolute():
+        raise DashboardLockConfigurationError(
+            f"User dashboard lock base must be absolute: {base}"
+        )
+    try:
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DashboardLockConfigurationError(
+            f"Cannot create user dashboard state directory: {base}"
+        ) from exc
+    if not _secure_user_runtime_base(base, uid):
+        raise DashboardLockConfigurationError(
+            "User dashboard lock base must be a real directory owned by the "
+            f"current account and not writable by other accounts: {base}"
+        )
+
+    lock_directory = base / USER_LOCK_DIRECTORY
+    try:
+        lock_directory.mkdir(mode=0o700, exist_ok=True)
+        directory_stat = lock_directory.lstat()
+    except OSError as exc:
+        raise DashboardLockConfigurationError(
+            f"Cannot create user dashboard lock directory: {lock_directory}"
+        ) from exc
+    if (
+        stat.S_ISLNK(directory_stat.st_mode)
+        or not stat.S_ISDIR(directory_stat.st_mode)
+        or directory_stat.st_uid != uid
+    ):
+        raise DashboardLockConfigurationError(
+            "User dashboard lock directory must be a real directory owned by "
+            f"the current account: {lock_directory}"
+        )
+    try:
+        os.chmod(lock_directory, 0o700)
+    except OSError as exc:
+        raise DashboardLockConfigurationError(
+            f"Cannot protect user dashboard lock directory: {lock_directory}"
+        ) from exc
+    return lock_directory
+
+
+def _absolute_environment_path(name: str) -> Path | None:
+    """Return an absolute XDG path, ignoring unset or malformed values."""
+
+    raw_value = os.environ.get(name, "").strip()
+    if not raw_value:
+        return None
+    candidate = Path(raw_value)
+    return candidate if candidate.is_absolute() else None
+
+
+def default_user_lock_path() -> Path:
+    """Return one stable per-user lock path for portable/source Linux runs.
+
+    Prefer the standard ``/run/user/<uid>`` location so ordinary desktop and
+    shell launches for one account cannot select different lock files.  A
+    private XDG runtime directory is the fallback for non-standard sessions;
+    headless sessions then use XDG state or the official state directory below
+    the current home.  The application slug is fixed so legacy config selection
+    cannot split the lock.
+    """
+
+    if fcntl is None or not hasattr(os, "getuid"):
+        raise DashboardLockConfigurationError(
+            "User dashboard locking requires POSIX flock support."
+        )
+    uid = os.getuid()
+    runtime_candidates = (
+        Path("/run/user") / str(uid),
+        _absolute_environment_path("XDG_RUNTIME_DIR"),
+    )
+    for runtime_base in runtime_candidates:
+        if runtime_base is not None and _secure_user_runtime_base(runtime_base, uid):
+            return _prepare_user_lock_directory(runtime_base, uid) / USER_LOCK_FILENAME
+
+    state_base = _absolute_environment_path("XDG_STATE_HOME")
+    if state_base is None:
+        state_base = Path.home() / ".local" / "state"
+    return _prepare_user_lock_directory(state_base, uid) / USER_LOCK_FILENAME
 
 
 def inspect_default_lock_provisioning() -> str | None:
@@ -155,11 +258,29 @@ class DashboardInstanceLock:
                     "deployment/tmpfiles.d/robot-thermal-monitoring.conf before starting the dashboard."
                 )
         if parent.is_symlink() or not parent.is_dir():
-            raise DashboardLockConfigurationError(
-                "로봇 열화상 모니터링 dashboard lock directory is not provisioned: "
-                f"{parent}. Install deployment/tmpfiles.d/robot-thermal-monitoring.conf "
-                "before starting the dashboard."
-            )
+            if factory_lock:
+                message = (
+                    "로봇 열화상 모니터링 dashboard lock directory is not provisioned: "
+                    f"{parent}. Install deployment/tmpfiles.d/robot-thermal-monitoring.conf "
+                    "before starting the dashboard."
+                )
+            else:
+                message = (
+                    "User dashboard lock directory is missing or unsafe: "
+                    f"{parent}"
+                )
+            raise DashboardLockConfigurationError(message)
+        if not factory_lock:
+            parent_stat = parent.lstat()
+            if (
+                not hasattr(os, "getuid")
+                or parent_stat.st_uid != os.getuid()
+                or stat.S_IMODE(parent_stat.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)
+            ):
+                raise DashboardLockConfigurationError(
+                    "User dashboard lock directory must be private and owned by "
+                    f"the current account: {parent}"
+                )
         # The factory lock is a root-provisioned, read-only-to-dashboard file.
         # Exclusive flock works on a read-only descriptor on the local Linux
         # filesystem, and this prevents an operator account from unlinking or
@@ -172,13 +293,20 @@ class DashboardInstanceLock:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         try:
-            fd = os.open(self.path, flags, 0o660)
+            fd = os.open(self.path, flags, 0o600)
         except OSError as exc:
-            raise DashboardLockConfigurationError(
-                "Cannot open the root-provisioned 로봇 열화상 모니터링 dashboard lock. "
-                "Verify deployment/tmpfiles.d/robot-thermal-monitoring.conf and the "
-                f"dashboard account's read access to {self.path}."
-            ) from exc
+            if factory_lock:
+                message = (
+                    "Cannot open the root-provisioned 로봇 열화상 모니터링 dashboard lock. "
+                    "Verify deployment/tmpfiles.d/robot-thermal-monitoring.conf and the "
+                    f"dashboard account's read access to {self.path}."
+                )
+            else:
+                message = (
+                    "Cannot open the current user's 로봇 열화상 모니터링 dashboard "
+                    f"lock: {self.path}."
+                )
+            raise DashboardLockConfigurationError(message) from exc
         try:
             file_stat = os.fstat(fd)
             if not stat.S_ISREG(file_stat.st_mode):
@@ -192,15 +320,21 @@ class DashboardInstanceLock:
                         "로봇 열화상 모니터링 dashboard lock must be root-owned and not "
                         "writable by group or others"
                     )
-            elif file_stat.st_uid == os.getuid():
-                os.fchmod(fd, 0o660)
+            elif file_stat.st_uid != os.getuid():
+                raise DashboardLockConfigurationError(
+                    "User dashboard lock must be owned by the current account: "
+                    f"{self.path}"
+                )
+            else:
+                os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             owner = self._read_owner(fd)
             os.close(fd)
             suffix = f" (current owner: {owner})" if owner else ""
+            scope = "this host" if factory_lock else "this Linux user account"
             raise DashboardAlreadyRunningError(
-                "로봇 열화상 모니터링 dashboard is already running on this host. "
+                f"로봇 열화상 모니터링 dashboard is already running for {scope}. "
                 "Do not start a second instance; use the existing dashboard window."
                 f"{suffix}"
             ) from exc

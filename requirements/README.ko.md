@@ -12,7 +12,7 @@ source-controlled 기준선이다. 실행 중인 장비의 전역 Python, 서비
   않는다.
 - `factory-runtime.constraints.txt`에는 위 직접 의존성과 실제 런타임 의존성 closure의
   정확한 버전을 고정했다. Dashboard 관련 패키지는 저장소 테스트에서 사용한 Python
-  환경, Backend 관련 패키지는 `Project_hotspot/backend/venv`에서 읽었다.
+  환경, Backend 관련 패키지는 당시 경로인 `Project_hotspot/backend/venv`에서 읽었다. 현재 소스 경로는 `backend/`다.
 - `factory-test.in`은 동일 후보 환경에서 회귀 테스트를 실행할 때만 추가한다.
 
 이는 wheel 해시, 운영체제 패키지, CPU 아키텍처까지 잠그는 공급망 artifact는 아니다.

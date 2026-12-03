@@ -1,5 +1,8 @@
 # 로봇 열화상 모니터링 공장 현장 배포·전환 런북
 
+> **전환 보류**: 이 버전은 이전 자료를 별도 백업하고 빈 DB와 새 설정으로 시작합니다.
+> 실제 MariaDB 및 대상 장비 검증과 스키마 지문 확정 전에는 아래 절차를 실행하지 않습니다.
+
 이 문서는 실제 라인 전환 승인 후 정비 창에서만 사용한다. 저장소의 예시는
 비밀값을 포함하지 않으며, 기존 운영 서비스·카메라·DB를 자동으로 변경하지
 않는다.
@@ -435,7 +438,7 @@ sudo systemctl restart robot-thermal-monitoring-backend.service
 sudo systemctl status robot-thermal-monitoring-backend.service --no-pager
 curl --fail --silent --show-error http://127.0.0.1:8000/api/health
 curl --fail --silent --show-error http://127.0.0.1:8000/api/ready
-cd /opt/robot-thermal-monitoring/current/Project_hotspot/backend
+cd /opt/robot-thermal-monitoring/current/backend
 sudo /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   PYTHONDONTWRITEBYTECODE=1 \
@@ -462,7 +465,7 @@ schema fingerprint 중 하나라도 실패하면 `transition_failed`가 backend�
 Dashboard가 모두 중지되어 있으므로 어느 프로세스도 release/venv 혼합 조합을 관측하지
 않는다.
 
-새 링크로 기동한 backend의 `--verify-fingerprint`는 17개 필수 테이블뿐 아니라,
+새 링크로 기동한 backend의 `--verify-fingerprint`는 3개 필수 테이블뿐 아니라,
 source-controlled `schema_manifest.json`의 정규화된 `SHOW CREATE TABLE` SHA-256
 기준선과 비교한다. `not_ready`, `drifted`, 또는 exit code 1/2이면 운전 전환을 중단한다. 이 명령은
 마이그레이션을 수행하지 않는다. 의도된 스키마 변경도 DBA 승인, 백업, 별도 검증된
@@ -474,9 +477,25 @@ source-controlled `schema_manifest.json`의 정규화된 `SHOW CREATE TABLE` SHA
 
 새 backend의 restart, `/api/health`, `/api/ready` 또는 schema preflight가 실패하면
 Dashboard를 시작하지 않는다. 이전 release와 venv target이 위 기록에 모두 있고 디렉터리가
-존재할 때만, 정비 승인 하에 다음을 수행한다. 기존 target이 없는 첫 설치 실패에서는
+존재할 때만 정비 승인 하에 아래 절차를 수행한다. 기존 target이 없는 첫 설치 실패에서는
 링크를 임의로 지우거나 legacy collector를 되살리지 말고 backend를 중지한 채 원인을
 분석한다.
+
+아래 명령을 실행하기 전에 [6. 롤백](#6-롤백)의 순서대로 다음 선행 조건을 완료한다.
+Dashboard와 backend를 중지하고 backend가 실제로 정지했는지 확인한다. 지정된 DBA가
+이전 release에 맞는 승인된 이전 DB의 위치와 상태를 확인하고, 복원이 필요한 경우
+검증된 이전 백업을 승인된 절차로 복원한 후 대상과 schema를 확인한다. 새 DB와 이전
+DB를 구분하고 이전 release를 새 schema에 연결하거나 두 schema를 혼용하지 않는다.
+
+보호된 `/etc/robot-thermal-monitoring/backend.env`를 필요한 경우 이전 백업에서 권한을
+보존해 복원하고, 승인된 이전 DB를 가리키는지와 소유권·접근 권한을 확인한다. 비밀값은
+화면, 로그, 명령 이력 또는 변경 기록에 남기지 않는다. 이전 DB 또는 환경 파일의
+정합성을 확인할 수 없으면 진행하지 않고 backend를 중지 상태로 유지한다.
+
+이 선행 조건은 아래 스크립트가 자동으로 보장하지 않는다. `/api/ready`와 schema
+fingerprint가 통과해도 의도한 이전 DB에 연결되었다는 증거는 아니므로 DBA가 DB 대상을
+별도로 확인해야 한다. 필요한 Dashboard 설정도 정지 상태에서 복원·검증하되 모든 검증이
+끝날 때까지 Dashboard를 시작하지 않는다.
 
 ```bash
 set -eu
@@ -506,15 +525,46 @@ sudo chown -h root:root /opt/robot-thermal-monitoring/current /opt/robot-thermal
 sudo install -o root -g root -m 0755 \
   "$previous_release/deployment/bin/robot-thermal-monitoring" \
   /usr/local/bin/robot-thermal-monitoring
+previous_unit="$previous_release/deployment/systemd/robot-thermal-monitoring-backend.service"
+sudo test -f "$previous_unit"
+previous_backend_dir="$(awk '
+  /^[[:space:]]*\[/ {
+    in_service = ($0 ~ /^[[:space:]]*\[Service\][[:space:]]*$/)
+    next
+  }
+  in_service && /^[[:space:]]*WorkingDirectory[[:space:]]*=/ {
+    value = $0
+    sub(/^[[:space:]]*WorkingDirectory[[:space:]]*=[[:space:]]*/, "", value)
+    sub(/[[:space:]]+$/, "", value)
+    count++
+    directory = value
+  }
+  END {
+    if (count != 1 || directory == "") exit 1
+    print directory
+  }
+' "$previous_unit")"
+case "$previous_backend_dir" in
+  /opt/robot-thermal-monitoring/current/backend|/opt/robot-thermal-monitoring/current/Project_hotspot/backend) ;;
+  *) echo 'rollback unit has an unsupported backend WorkingDirectory' >&2; false ;;
+esac
+sudo test -d "$previous_backend_dir"
+sudo test -f "$previous_backend_dir/schema_preflight.py"
 sudo install -o root -g root -m 0644 \
-  "$previous_release/deployment/systemd/robot-thermal-monitoring-backend.service" \
+  "$previous_unit" \
   /etc/systemd/system/robot-thermal-monitoring-backend.service
 sudo systemctl daemon-reload
+effective_backend_dir="$(sudo systemctl show robot-thermal-monitoring-backend.service \
+  -p WorkingDirectory --value)"
+if [ "$effective_backend_dir" != "$previous_backend_dir" ]; then
+  echo 'rollback unit effective WorkingDirectory differs from the release unit' >&2
+  false
+fi
 sudo systemctl reset-failed robot-thermal-monitoring-backend.service
 sudo systemctl restart robot-thermal-monitoring-backend.service
 curl --fail --silent --show-error http://127.0.0.1:8000/api/health
 curl --fail --silent --show-error http://127.0.0.1:8000/api/ready
-cd /opt/robot-thermal-monitoring/current/Project_hotspot/backend
+cd -- "$previous_backend_dir"
 sudo /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   PYTHONDONTWRITEBYTECODE=1 \
@@ -555,23 +605,18 @@ sudo systemctl is-enabled hotspot-flir-collector.service
 2. `/var/lib/robot-thermal-monitoring/config.json`의 카메라 IP, ROI, 임계값, 보존 기간,
    백엔드 URL을 두 사람이
    교차 검토한다.
-   - `config.example.json`의 초기값은 `backend.enabled=false`다. 이 상태에서는
-     Dashboard가 카메라 수집을 시작하지 않는 것이 정상이다. 전환 담당자는 이 값을
-     우회해 켜거나 config 파일을 임의 편집하지 않는다.
-   - Settings에서 승인된 공장·생산라인·로봇·카메라 Backend asset을 등록하고,
-     저장 성공으로 받은 카메라 식별자와 backend 연결을 두 사람이 확인한 뒤에만
-     `backend.enabled` 상태로 수집 승인을 진행한다. 등록 또는 저장에 실패하면
-     Dashboard를 시작하지 않고 Backend 문제를 먼저 해결한다.
+   - 카메라 주소, ROI, 온도 기준과 보정은 로컬 파일에서 관리한다. 설정 저장과
+     감시 판정은 Backend의 설정 테이블이나 DB ID를 참조하지 않는다.
+   - `config.example.json`의 초기값은 `backend.enabled=false`다. DB 기록을 사용하려면
+     승인된 Backend 주소와 새 DB를 설정하고 연결을 별도로 검증한다. DB를 사용하지
+     않거나 전송에 실패한 구간의 측정·알람 DB 이력은 자동 복구되지 않는다.
    - Settings 저장 전 촬영을 정지하고 이전 CaptureSession과 GigE reader 종료가
-     완료될 때까지 기다린다. 공장 모드에서는 수집 중 설정 저장이 거부된다. 저장은
-     Backend asset 등록, ROI threshold 동기화, 로컬 `config.json` 원자적 교체 순으로
-     수행되며, 어느 단계든 실패하면 촬영을 정지한 채 원인을 해결하고 다시 승인한다.
-   - `0 < warning_delta < critical_delta`여야 한다.
-   - Backend의 활성 `threshold_profiles`에도 같은 순서, 유한 온도값, 양수 hotspot
-     크기와 `min_hotspot_size <= min_hotspot_size_max`, 음수가 아닌 cooldown이
-     적용되어야 한다. 활성 ROI는 `(camera_id, roi_name)`당 한 버전만 있어야 한다.
-     전환 전 읽기 전용 감사에서 기존 위반·중복이 발견되면 Dashboard나 배포 스크립트로
-     자동 수정하지 말고 DBA 승인 정리 및 재검증이 끝날 때까지 현장 전환을 차단한다.
+     완료될 때까지 기다린다. 공장 모드에서는 수집 중 설정 저장이 거부된다. 일반
+     설정은 로컬 `config.json`을 원자적으로 교체하며, ROI와 보정은 각 도구에서
+     별도로 저장한다. 실패 시 촬영을 정지한 채 원인을 해결하고 다시 검증한다.
+   - `0 < warning_delta < critical_delta`여야 한다. 유한 온도값, 양수 hotspot 크기,
+     `min_hotspot_size <= min_hotspot_size_max` 및 음수가 아닌 cooldown을 로컬 설정에서
+     검증한다. 측정 당시 적용된 기준과 ROI 정보는 이력으로만 DB에 남는다.
    - 데이터셋은 볼륨 루트가 아닌 전용 하위 폴더여야 한다. 예:
      `/media/robot-thermal-monitoring-data/line-a`.
    - 무결성 복구, metadata 재생성, 삭제 보존 작업은 대시보드의 자동 타이머에서
@@ -610,23 +655,33 @@ sudo systemctl is-enabled hotspot-flir-collector.service
    뒤 서비스 상태를 각각 기록한다. Critical Telegram은 느리거나 사용할 수 없는
    DB 저장을 기다리지 않고 즉시 시도된다. 따라서 `alert_id`를 얻기 전에 Telegram이
    도착할 수 있다. 이후 최대 15초 동안 alert ID를 얻으면 감사 기록을 best-effort로
-   추가하지만, 지연·장애 시 `notification_deliveries` 이력이 없을 수 있다.
+   추가하지만, 지연·장애 시 `events`에 전송 결과 이력이 없을 수 있다.
    Telegram 도착과 DB 이벤트·감사 이력은 각각 별도로 판정한다. 한 항목이라도
    실패하면 운전 전환 대신 롤백 판단으로 넘어간다.
 
 ## 6. 롤백
 
-1. 대시보드는 GUI의 정상 종료로 멈추고, 백엔드는 정비 승인 하에 멈춘다.
-2. release 또는 venv 전환 실패는 [3.1 전환 실패 시 rollback](#31-전환-실패-시-rollback)의
-   명령으로 이전 `current`와 `venv` 링크를 함께 원자적으로 되돌린다. 이전 release의
-   systemd unit도 함께 복원하고 `daemon-reload` 뒤 명시적으로 backend를 재시작한다.
-3. 백업한 `/etc/robot-thermal-monitoring/backend.env`,
-   `/var/lib/robot-thermal-monitoring/config.json`, `/var/lib/robot-thermal-monitoring/dashboard.env`는
-   실제로 변경된 경우에만 권한을 보존해 복원한다. DB 변경이 있었다면 사전에 지정한
-   DBA가 해당 백업과 검증 절차로만 복원한다.
-4. rollback backend의 `/api/health`, `/api/ready`, journal, schema fingerprint를
-   재확인한다. 모두 통과할 때까지 Dashboard를 시작하지 않는다.
-5. 모든 확인을 통과한 뒤에만 승인된 런처로 Dashboard를 한 번 실행한다.
+1. Dashboard는 GUI의 정상 종료로 멈추고, backend는 정비 승인 하에 멈춘 뒤 실제 정지
+   상태를 확인한다. 이후 DB와 환경을 준비하는 동안 둘 다 시작하지 않는다.
+2. 지정된 DBA가 이전 release에 사용할 승인된 이전 DB를 식별하고 보존 상태를 확인한다.
+   복원이 필요하면 검증된 이전 백업을 승인된 대상에 DBA의 복원·검증 절차로 복원하고,
+   이전 release에 필요한 DB 대상과 schema를 확인한다. 새 DB와 이전 DB를 구분하여
+   이전 release를 새 schema에 연결하거나 두 schema를 혼용하지 않는다. 이전 DB 또는
+   호환성을 확인할 수 없으면 backend를 중지 상태로 유지하고 원인을 해결한다.
+3. `/etc/robot-thermal-monitoring/backend.env`가 승인된 이전 DB를 가리키는지 확인하고,
+   필요하면 보호된 이전 백업에서 소유권과 권한을 보존해 복원한 뒤 다시 확인한다. 비밀값은
+   화면, 로그, 명령 이력 또는 변경 기록에 남기지 않는다. 이전 Dashboard에 필요한
+   `/var/lib/robot-thermal-monitoring/config.json`과
+   `/var/lib/robot-thermal-monitoring/dashboard.env`도 필요한 경우 권한을 보존해 복원·검증한다.
+   파일이나 DB 대상의 정합성을 확인할 수 없으면 진행하지 않는다.
+4. 위 선행 조건을 완료한 뒤 [3.1 전환 실패 시 rollback](#31-전환-실패-시-rollback)의
+   명령으로 이전 `current`와 `venv` 링크 및 이전 release의 systemd unit을 복원하고
+   backend를 재시작한다.
+5. rollback backend의 `/api/health`, `/api/ready`, journal, schema fingerprint를
+   재확인한다. 이 검사만으로 DB의 실제 대상은 식별되지 않으므로 DBA가 승인된 이전 DB에
+   연결되었는지도 별도로 확인한다. 확인에 실패하면 backend를 멈추고 Dashboard를 시작하지
+   않는다.
+6. 모든 확인을 통과한 뒤에만 승인된 런처로 Dashboard를 한 번 실행한다.
 
 롤백은 대시보드 이전 릴리스로의 복귀이지 레거시 collector의 재가동이 아니다.
 collector 마스크 해제는 별도 사고 승인과 원인 분석 없이는 금지한다.

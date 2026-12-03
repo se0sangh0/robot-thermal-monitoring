@@ -1,4 +1,15 @@
-# tools — 모니터링 대시보드 GUI, ROI 선택기, 캘리브레이션
-from .product_dashboard import ProductDashboard, main as dashboard_main
+"""Dashboard and helper tools.
+
+Keep GUI imports lazy so non-UI tools can be used without importing Tk.
+"""
 
 __all__ = ["ProductDashboard", "dashboard_main"]
+
+
+def __getattr__(name):
+    if name in __all__:
+        from ..ui.product_dashboard import ProductDashboard, main
+        if name == "ProductDashboard":
+            return ProductDashboard
+        return main
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

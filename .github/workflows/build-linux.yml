@@ -6,7 +6,7 @@ on:
       version:
         description: Debian-compatible package version
         required: true
-        default: 1.0.0
+        default: 2.0.0
   push:
     branches:
       - main
@@ -73,7 +73,8 @@ jobs:
           sudo apt-get install --yes --no-install-recommends \
             python3-venv python3-tk xvfb xauth file dpkg-dev \
             libgl1 libglib2.0-0 libx11-6 libxext6 libxrender1 \
-            libxft2 libfontconfig1 libsm6 libice6 libimage-exiftool-perl
+            libxft2 libfontconfig1 libsm6 libice6 libimage-exiftool-perl \
+            fonts-noto-cjk
 
       - name: Create Python 3.10 build environment
         shell: bash
@@ -105,10 +106,97 @@ jobs:
           print("opencv", cv2.__version__)
           PY
 
+      - name: Verify portable config-relative paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_root=$(mktemp -d)
+          cleanup() {
+            chmod -R u+w "$test_root" 2>/dev/null || true
+            rm -rf "$test_root"
+          }
+          trap cleanup EXIT HUP INT TERM
+          mkdir -p "$test_root/config" "$test_root/logs" "$test_root/release"
+          chmod 0555 "$test_root/release"
+          export ROBOT_THERMAL_MONITORING_CONFIG="$test_root/config/config.json"
+          export ROBOT_THERMAL_MONITORING_LOG_DIR="$test_root/logs"
+          cd "$test_root/release"
+          PYTHONPATH="$GITHUB_WORKSPACE" \
+            "$GITHUB_WORKSPACE/.venv-linux/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+
+          from thermal_monitoring.config import (
+              AppConfig,
+              load_config,
+              resolve_runtime_path,
+              save_config,
+              validate_config,
+          )
+          from thermal_monitoring.data.pairs import latest_analysis_pair
+
+          config_path = Path(os.environ["ROBOT_THERMAL_MONITORING_CONFIG"])
+          config_root = config_path.parent.resolve()
+
+          # An explicit config path must remain authoritative even when the
+          # process environment points somewhere else.  The decoy makes ".."
+          # resolve to the protected home directory if a caller drops the
+          # explicit path during validation.
+          decoy_config = Path.home() / "rtm-config-decoy" / "config.json"
+          os.environ["ROBOT_THERMAL_MONITORING_CONFIG"] = str(decoy_config)
+          path_sensitive_config = AppConfig()
+          path_sensitive_config.paths.dataset_dir = ".."
+          path_sensitive_config.paths.overlay_dir = "../overlay"
+          save_config(path_sensitive_config, config_path)
+          explicit_config = load_config(config_path, force_reload=True, strict=True)
+          assert resolve_runtime_path(
+              explicit_config.paths.dataset_dir,
+              config_path=config_path,
+          ) == config_root.parent
+
+          save_config(AppConfig(), config_path)
+          os.environ["ROBOT_THERMAL_MONITORING_CONFIG"] = str(config_path)
+          config = load_config(config_path, force_reload=True)
+          dataset = resolve_runtime_path(
+              config.paths.dataset_dir,
+              config_path=config_path,
+          )
+          overlay = resolve_runtime_path(
+              config.paths.overlay_dir,
+              config_path=config_path,
+          )
+          homography = resolve_runtime_path(
+              config.paths.homography_path,
+              config_path=config_path,
+          )
+
+          assert dataset == config_root / "thermal_dataset"
+          assert overlay == dataset / "overlay"
+          assert homography == config_root / "thermal_to_rgb.npy"
+          validate_config(config, collection_mode=True, config_path=config_path)
+
+          capture_dir = dataset / "2026-01-01" / "00-06"
+          capture_dir.mkdir(parents=True)
+          base = "20260101000000_000001"
+          thermal = capture_dir / f"{base}.jpg"
+          visual = capture_dir / f"{base}_visual.jpg"
+          thermal_npy = capture_dir / f"{base}_thermal.npy"
+          thermal.touch()
+          visual.touch()
+          thermal_npy.touch()
+
+          pair = latest_analysis_pair(dataset, visual_mode=config.tools.mode == "both")
+          assert pair is not None
+          assert pair["thermal"] == thermal
+          assert pair["visual"] == visual
+          assert pair["npy"] == thermal_npy
+          print("Portable paths remain anchored to the selected config directory")
+          PY
+
       - name: Build tar and deb packages
         shell: bash
         env:
-          PACKAGE_VERSION: ${{ inputs.version || format('1.0.{0}', github.run_number) }}
+          PACKAGE_VERSION: ${{ inputs.version || format('2.0.{0}', github.run_number) }}
         run: |
           set -euo pipefail
           export PATH="$GITHUB_WORKSPACE/.venv-linux/bin:$PATH"
@@ -166,26 +254,80 @@ jobs:
             -name "robot-thermal-monitoring_*_${{ matrix.arch }}.deb" -print -quit)
           test -n "$deb"
           smoke_home=$(mktemp -d)
+          first_pid=""
           cleanup() {
+            if [[ -n "$first_pid" ]]; then
+              kill "$first_pid" >/dev/null 2>&1 || true
+              wait "$first_pid" >/dev/null 2>&1 || true
+            fi
             sudo dpkg --remove robot-thermal-monitoring >/dev/null 2>&1 || true
             rm -rf "$smoke_home"
           }
           trap cleanup EXIT HUP INT TERM
           sudo dpkg --install "$deb"
+          mkdir -p "$smoke_home/runtime"
+          chmod 0700 "$smoke_home/runtime"
+          export HOME="$smoke_home"
+          export XDG_CONFIG_HOME="$smoke_home/config"
+          export XDG_STATE_HOME="$smoke_home/state"
+          export XDG_RUNTIME_DIR="$smoke_home/runtime"
+
+          first_output="$smoke_home/first-run.log"
+          xvfb-run -a timeout --signal=TERM 30s robot-thermal-monitoring \
+            >"$first_output" 2>&1 &
+          first_pid=$!
+
+          config_file="$smoke_home/config/robot-thermal-monitoring-v2/config.json"
+          for _ in $(seq 1 40); do
+            [[ -s "$config_file" ]] && break
+            if ! kill -0 "$first_pid" 2>/dev/null; then
+              wait "$first_pid" || true
+              first_pid=""
+              cat "$first_output" >&2
+              echo "Installed Debian dashboard exited before creating config" >&2
+              exit 1
+            fi
+            sleep 0.25
+          done
+          test -s "$config_file"
+
+          second_output="$smoke_home/second-run.log"
           set +e
-          HOME="$smoke_home" \
-          XDG_CONFIG_HOME="$smoke_home/config" \
-          XDG_STATE_HOME="$smoke_home/state" \
-            xvfb-run -a timeout --signal=TERM 15s robot-thermal-monitoring
-          status=$?
+          xvfb-run -a timeout --signal=TERM 5s robot-thermal-monitoring \
+            >"$second_output" 2>&1
+          second_status=$?
           set -e
-          if [[ "$status" -ne 124 ]]; then
-            error_log="$smoke_home/state/robot-thermal-monitoring/logs/startup-error.log"
-            [[ ! -f "$error_log" ]] || cat "$error_log" >&2
-            echo "Installed Debian dashboard exited unexpectedly (status=$status)" >&2
+          if [[ "$second_status" -ne 1 ]] || \
+             ! grep -Fq "already running" "$second_output"; then
+            cat "$second_output" >&2
+            echo "Second dashboard was not rejected by the per-user lock (status=$second_status)" >&2
             exit 1
           fi
-          test -s "$smoke_home/config/robot-thermal-monitoring/config.json"
+
+          set +e
+          wait "$first_pid"
+          first_status=$?
+          set -e
+          first_pid=""
+          if [[ "$first_status" -ne 124 ]]; then
+            error_log="$smoke_home/state/robot-thermal-monitoring-v2/logs/startup-error.log"
+            [[ ! -f "$error_log" ]] || cat "$error_log" >&2
+            cat "$first_output" >&2
+            echo "Installed Debian dashboard exited unexpectedly (status=$first_status)" >&2
+            exit 1
+          fi
+
+          third_output="$smoke_home/third-run.log"
+          set +e
+          xvfb-run -a timeout --signal=TERM 5s robot-thermal-monitoring \
+            >"$third_output" 2>&1
+          third_status=$?
+          set -e
+          if [[ "$third_status" -ne 124 ]]; then
+            cat "$third_output" >&2
+            echo "Dashboard did not restart after lock release (status=$third_status)" >&2
+            exit 1
+          fi
 
       - name: Upload packages
         uses: actions/upload-artifact@v4

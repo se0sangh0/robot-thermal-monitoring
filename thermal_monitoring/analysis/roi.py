@@ -12,7 +12,12 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from ..config import load_config, RoiConfig as AppRoiConfig, RoiEntry
+from ..config import (
+    load_config,
+    resolve_runtime_path,
+    RoiConfig as AppRoiConfig,
+    RoiEntry,
+)
 from ..logger import get_logger
 
 _log = get_logger("analysis.roi")
@@ -44,6 +49,7 @@ class RoiResult:
     over_temp_pixels: int = 0       # 기준 온도 초과 픽셀 수
     max_hotspot_size: int = 0       # 가장 큰 초과 클러스터 크기 (connected component)
     hotspot_centroids: list = field(default_factory=list)  # [(x, y, temp), ...] in 640x480 좌표계
+    min_temp: float | None = None
 
 
 def load_roi_config() -> RoiConfig:
@@ -77,14 +83,14 @@ def load_roi_config() -> RoiConfig:
 
 
 def _scale_roi_to_npy(
-    roi: RoiConfig, npy_shape: tuple
+    roi: RoiConfig, npy_shape: tuple, display_dimensions: tuple[int, int] | None = None
 ) -> tuple:
     """
     Thermal 이미지 좌표(640x480)를 .npy 행렬 좌표로 변환.
     .npy shape = (H, W) 이므로 (height, width) 순서에 주의.
     """
     npy_h, npy_w = npy_shape
-    display_w, display_h = _display_dimensions()
+    display_w, display_h = display_dimensions or _display_dimensions()
     scale_x = npy_w / display_w
     scale_y = npy_h / display_h
 
@@ -101,7 +107,10 @@ def _scale_roi_to_npy(
     return ny1, ny2, nx1, nx2  # numpy 슬라이싱 순서: y1:y2, x1:x2
 
 
-def extract_roi_from_npy(npy_path: str, config: Optional[RoiConfig] = None) -> RoiResult:
+def extract_roi_from_npy(
+    npy_path: str, config: Optional[RoiConfig] = None, *,
+    display_dimensions: tuple[int, int] | None = None,
+) -> RoiResult:
     """
     .npy 파일에서 ROI 영역 온도 통계 추출.
 
@@ -112,39 +121,40 @@ def extract_roi_from_npy(npy_path: str, config: Optional[RoiConfig] = None) -> R
     Returns:
         RoiResult (roi_thermal, max_temp, mean_temp, hot_temp_95, roi_bounds)
     """
+    thermal = np.load(npy_path, allow_pickle=False)
+    return extract_roi_from_array(thermal, config, display_dimensions=display_dimensions)
+
+
+def extract_roi_from_array(
+    thermal: np.ndarray, config: Optional[RoiConfig] = None, *,
+    display_dimensions: tuple[int, int] | None = None,
+) -> RoiResult:
+    """Calculate one ROI using an already-read temperature frame."""
     if config is None:
         config = load_roi_config()
-
-    thermal = np.load(npy_path).astype(np.float32)
+    thermal = np.asarray(thermal).astype(np.float32, copy=False)
 
     if thermal.ndim != 2:
         raise ValueError(f"Expected 2D thermal array, got shape {thermal.shape}")
 
-    y1, y2, x1, x2 = _scale_roi_to_npy(config, thermal.shape)
+    y1, y2, x1, x2 = _scale_roi_to_npy(config, thermal.shape, display_dimensions)
 
-    # 유효성 검사 - ROI가 너무 작으면 전체 프레임 사용
     if y2 <= y1 or x2 <= x1:
-        _log.warning("ROI too small (%d,%d)-(%d,%d), using full frame", config.x1, config.y1, config.x2, config.y2)
-        roi = thermal
-    else:
-        roi = thermal[y1:y2, x1:x2]
-
-    # NaN 제거
-    valid = roi[~np.isnan(roi)]
-    if len(valid) == 0:
-        _log.warning("ROI has zero valid pixels (all NaN) — returning zeroed result")
-        return RoiResult(
-            roi_thermal=roi,
-            max_temp=0.0,
-            mean_temp=0.0,
-            hot_temp_95=0.0,
-            roi_bounds=(config.x1, config.y1, config.x2, config.y2),
+        raise ValueError(
+            "ROI maps to zero temperature pixels: "
+            f"({config.x1},{config.y1})-({config.x2},{config.y2})"
         )
+    roi = thermal[y1:y2, x1:x2]
+
+    finite_mask = np.isfinite(roi)
+    valid = roi[finite_mask]
+    if valid.size == 0:
+        raise ValueError("ROI contains no finite temperature values")
 
     # 국소 발열 클러스터 분석
     # baseline + warning_delta 기준 초과 픽셀을 connected components로 그룹화
     over_threshold = config.baseline_temp + config.warning_delta
-    hotspot_mask = roi > over_threshold
+    hotspot_mask = finite_mask & (roi > over_threshold)
     over_pixels = int(np.sum(hotspot_mask))
 
     MIN_HOTSPOT = 3  # 노이즈 필터링: 3픽셀 이상만 실제 발열로 인정
@@ -161,7 +171,7 @@ def extract_roi_from_npy(npy_path: str, config: Optional[RoiConfig] = None) -> R
             max_cluster = int(stats[1:, cv2.CC_STAT_AREA].max())
 
         # ROI 내부 좌표 -> thermal 이미지(640x480) 좌표로 변환
-        display_w, display_h = _display_dimensions()
+        display_w, display_h = display_dimensions or _display_dimensions()
         scale_back_x = display_w / thermal.shape[1]
         scale_back_y = display_h / thermal.shape[0]
 
@@ -185,6 +195,7 @@ def extract_roi_from_npy(npy_path: str, config: Optional[RoiConfig] = None) -> R
 
     return RoiResult(
         roi_thermal=roi,
+        min_temp=float(np.min(valid)),
         max_temp=float(np.nanmax(valid)),
         mean_temp=float(np.nanmean(valid)),
         hot_temp_95=float(np.nanpercentile(valid, 95)),
@@ -195,7 +206,10 @@ def extract_roi_from_npy(npy_path: str, config: Optional[RoiConfig] = None) -> R
     )
 
 
-def extract_all_rois_from_npy(npy_path: str, config: Optional[RoiConfig] = None) -> list[RoiResult]:
+def extract_all_rois_from_npy(
+    npy_path: str, config: Optional[RoiConfig] = None, *,
+    display_dimensions: tuple[int, int] | None = None,
+) -> list[RoiResult]:
     """
     .npy 파일에서 모든 ROI 영역의 온도 통계를 추출.
 
@@ -209,13 +223,22 @@ def extract_all_rois_from_npy(npy_path: str, config: Optional[RoiConfig] = None)
     Returns:
         RoiResult 리스트 (rois가 없으면 길이 1)
     """
+    thermal = np.load(npy_path, allow_pickle=False)
+    return extract_all_rois_from_array(thermal, config, display_dimensions=display_dimensions)
+
+
+def extract_all_rois_from_array(
+    thermal: np.ndarray, config: Optional[RoiConfig] = None, *,
+    display_dimensions: tuple[int, int] | None = None,
+) -> list[RoiResult]:
+    """Calculate every configured ROI from one stable temperature frame."""
     if config is None:
         config = load_roi_config()
 
     rois = config.rois if config.rois else []
     if not rois:
         # 하위 호환: rois 리스트가 없으면 기존 단일 ROI 방식
-        result = extract_roi_from_npy(npy_path, config)
+        result = extract_roi_from_array(thermal, config, display_dimensions=display_dimensions)
         return [result]
 
     results = []
@@ -238,7 +261,7 @@ def extract_all_rois_from_npy(npy_path: str, config: Optional[RoiConfig] = None)
             warning_delta=config.warning_delta,
             critical_delta=config.critical_delta,
         )
-        result = extract_roi_from_npy(npy_path, single_config)
+        result = extract_roi_from_array(thermal, single_config, display_dimensions=display_dimensions)
         result.roi_name = entry.name
         result.db_roi_id = entry.db_roi_id
         results.append(result)
@@ -287,7 +310,7 @@ if __name__ == "__main__":
     setup_encoding()
 
     cfg = load_config()
-    dataset_dir = cfg.paths.dataset_dir
+    dataset_dir = str(resolve_runtime_path(cfg.paths.dataset_dir))
 
     print("=== ROI Test ===\n")
     config = load_roi_config()

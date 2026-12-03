@@ -53,6 +53,7 @@ class _RoiState:
     last_alarm_time: float = 0.0
     last_alarm_attempt: float = 0.0
     alarm_pending: bool = False
+    cooldown_alarm_pending: bool = False
 
 
 @dataclass
@@ -63,6 +64,7 @@ class MonitorState:
     alarm_cooldown: float = 600.0
     alarm_pending: bool = False        # 전송 실패한 CRITICAL 알람이 재시도 대기 중인지
     last_alarm_attempt: float = 0.0    # 마지막 전송 시도 시각 (재시도 백오프용)
+    cooldown_alarm_pending: bool = False  # 쿨다운 중 재발한 Critical 상태
 
     # ── 다중 ROI: 이름 → _RoiState (lazy 초기화) ──
     _roi_states: dict = field(default_factory=dict)
@@ -80,6 +82,8 @@ def evaluate_threshold(
     warning_delta: float = 15.0,
     critical_delta: float = 25.0,
     max_hotspot_size: int = 0,
+    *,
+    hotspot_limits: tuple[int, int] | None = None,
 ) -> Status:
     """
     이중 경로 온도 상태 판정.
@@ -90,7 +94,7 @@ def evaluate_threshold(
     경로 2 (max 온도): ROI 대비 소수 픽셀만 국소 과열되어
         95th가 묻히는 경우를 보완. cluster >= 10px로 노이즈 방지.
     """
-    min_hotspot_size, min_hotspot_size_max = _hotspot_limits()
+    min_hotspot_size, min_hotspot_size_max = hotspot_limits or _hotspot_limits()
     cluster_95 = max_hotspot_size >= min_hotspot_size
     cluster_max = max_hotspot_size >= min_hotspot_size_max
 
@@ -110,29 +114,16 @@ def evaluate_threshold(
 
 
 def should_alarm(new_status: Status, state: MonitorState, *, roi_name: str | None = None) -> bool:
-    """Critical 상태 변화일 때만 알림. Warning은 인터벌만 전환.
-
-    roi_name이 주어지면 해당 ROI별 독립 쿨다운을 적용하고,
-    None이면 state.last_alarm_time 기준 전역 쿨다운을 적용한다 (하위 호환).
-    """
+    """새 Critical 또는 쿨다운 중 재발해 지속된 Critical을 한 번 알린다."""
     if new_status != Status.CRITICAL:
         return False
-
-    if roi_name is not None:
-        rs = state.roi_state(roi_name)
-        if new_status == rs.status:
-            return False
-        now = time.time()
-        if rs.last_alarm_time > 0 and (now - rs.last_alarm_time) < state.alarm_cooldown:
-            return False
-        return True
-    else:
-        if new_status == state.status:
-            return False
-        now = time.time()
-        if state.last_alarm_time > 0 and (now - state.last_alarm_time) < state.alarm_cooldown:
-            return False
-        return True
+    current = state.roi_state(roi_name) if roi_name is not None else state
+    if current.status == Status.CRITICAL and not current.cooldown_alarm_pending:
+        return False
+    return not (
+        current.last_alarm_time > 0
+        and time.time() - current.last_alarm_time < state.alarm_cooldown
+    )
 
 
 def evaluate_with_state(
@@ -147,10 +138,11 @@ def evaluate_with_state(
     max_hotspot_size: int = 0,
     *,
     roi_name: str | None = None,
+    hotspot_limits: tuple[int, int] | None = None,
 ) -> tuple[Status, bool]:
     new_status = evaluate_threshold(
         hot_temp, max_temp, baseline, warning_delta, critical_delta,
-        max_hotspot_size,
+        max_hotspot_size, hotspot_limits=hotspot_limits,
     )
     do_alarm = should_alarm(new_status, state, roi_name=roi_name)
 
@@ -193,6 +185,7 @@ def evaluate_rois_with_state(
     warning_delta: float,
     critical_delta: float,
     state: MonitorState,
+    hotspot_limits: tuple[int, int] | None = None,
 ) -> tuple[list[dict], dict, bool]:
     """다중 ROI를 개별 판정하고 최악 ROI/알람 여부를 집계한다."""
     per_roi_statuses: list[dict] = []
@@ -208,21 +201,33 @@ def evaluate_rois_with_state(
             over_temp_pixels=rr.over_temp_pixels,
             max_hotspot_size=rr.max_hotspot_size,
             roi_name=rr.roi_name if rr.roi_name else None,
+            hotspot_limits=hotspot_limits,
         )
         per_roi_statuses.append({"roi_name": rr.roi_name, "status": s, "alarm": a, "roi": rr})
 
-    worst = max(per_roi_statuses, key=lambda x: (_STATUS_RANK[x["status"]], x["roi"].hot_temp_95))
-    do_alarm = any(ps["alarm"] for ps in per_roi_statuses)
-    return per_roi_statuses, worst, do_alarm
+    triggered = [item for item in per_roi_statuses if item["alarm"]]
+    candidates = triggered or per_roi_statuses
+    worst = max(
+        candidates,
+        key=lambda item: (_STATUS_RANK[item["status"]], item["roi"].hot_temp_95),
+    )
+    return per_roi_statuses, worst, bool(triggered)
 
 
 def apply_roi_state_updates(state: MonitorState, per_roi_statuses: list[dict]) -> None:
     """ROI별 상태/알람 시각을 MonitorState에 반영한다."""
     for ps in per_roi_statuses:
         roi_name = ps["roi_name"]
-        if roi_name:
-            roi_state = state.roi_state(roi_name)
-            roi_state.status = ps["status"]
-            if ps["alarm"]:
-                roi_state.last_alarm_time = time.time()
-                roi_state.alarm_pending = False
+        current = state.roi_state(roi_name) if roi_name else state
+        previous_status = current.status
+        current.status = ps["status"]
+        if ps["status"] != Status.CRITICAL:
+            current.cooldown_alarm_pending = False
+        elif ps["alarm"]:
+            current.last_alarm_time = time.time()
+            current.alarm_pending = False
+            current.cooldown_alarm_pending = False
+        elif previous_status != Status.CRITICAL and current.last_alarm_time > 0:
+            # The decision was suppressed by cooldown; retain this recurrence
+            # only while Critical continues in subsequent valid captures.
+            current.cooldown_alarm_pending = True

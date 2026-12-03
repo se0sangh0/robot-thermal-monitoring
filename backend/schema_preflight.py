@@ -8,6 +8,7 @@ enabling dashboard capture on a factory line.
 Examples:
     python schema_preflight.py
     python schema_preflight.py --json
+    python schema_preflight.py --show-fingerprint --json
     python schema_preflight.py --manifest /path/to/schema_manifest.json
 """
 
@@ -146,6 +147,11 @@ def _print_human_result(result: dict[str, Any]) -> None:
         print("Required tables exist but their structure differs from the baseline")
         return
 
+    if "actual_fingerprint" in result and "fingerprint_matches" not in result:
+        print("SCHEMA FINGERPRINT (NOT VERIFIED)")
+        print("actual_fingerprint: " + result["actual_fingerprint"])
+        return
+
     print(
         "SCHEMA READY "
         f"({len(result['required_tables'])} required tables present; "
@@ -168,12 +174,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit a machine-readable result",
     )
-    parser.add_argument(
+    fingerprint_options = parser.add_mutually_exclusive_group()
+    fingerprint_options.add_argument(
         "--verify-fingerprint",
         action="store_true",
         help=(
             "Also compare normalized SHOW CREATE TABLE output with the "
             "source-controlled baseline (read-only)"
+        ),
+    )
+    fingerprint_options.add_argument(
+        "--show-fingerprint",
+        action="store_true",
+        help=(
+            "Calculate the current schema fingerprint without comparing or "
+            "saving a baseline (read-only)"
         ),
     )
     args = parser.parse_args(argv)
@@ -182,6 +197,12 @@ def main(argv: list[str] | None = None) -> int:
         manifest = load_schema_manifest(args.manifest)
         required_tables = tuple(manifest["required_tables"])
         result = check_required_tables(_load_engine(), required_tables)
+
+        if args.show_fingerprint and not result["missing_tables"]:
+            result["actual_fingerprint"] = calculate_schema_fingerprint(
+                _load_engine(),
+                required_tables,
+            )
 
         if args.verify_fingerprint:
             fingerprint = manifest.get("schema_fingerprint")
@@ -219,13 +240,15 @@ def main(argv: list[str] | None = None) -> int:
         result["status"] = "not_ready"
     elif args.verify_fingerprint and not result.get("fingerprint_matches"):
         result["status"] = "drifted"
+    elif args.show_fingerprint:
+        result["status"] = "fingerprint_calculated"
     else:
         result["status"] = "ready"
     if args.json:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     else:
         _print_human_result(result)
-    return 0 if result["status"] == "ready" else 1
+    return 0 if result["status"] in {"ready", "fingerprint_calculated"} else 1
 
 
 if __name__ == "__main__":

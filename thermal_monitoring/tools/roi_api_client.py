@@ -1,4 +1,4 @@
-"""REST API client used by the ROI settings UI."""
+"""Legacy ROI client; the local-settings backend no longer exposes this API."""
 
 from __future__ import annotations
 
@@ -99,6 +99,48 @@ def resolve_camera_id(
     )
 
 
+def _active_rois(rows: object, camera_id: int) -> list[dict]:
+    if not isinstance(rows, list):
+        raise RoiApiError("ROI 조회 응답에 rois 목록이 없습니다.")
+    active = []
+    ids = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise RoiApiError("ROI 조회 결과가 올바르지 않습니다.")
+        try:
+            row_camera = int(row["camera_id"])
+            roi_id = int(row["roi_id"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RoiApiError("ROI 조회 결과의 DB ID가 올바르지 않습니다.") from exc
+        if row_camera != camera_id or not row.get("enabled", True):
+            continue
+        if roi_id <= 0 or roi_id in ids:
+            raise RoiApiError("활성 ROI의 DB ID가 올바르지 않습니다.")
+        ids.add(roi_id)
+        active.append(row)
+    return active
+
+
+def _matching_active_rois(active: list[dict], desired: list[dict]) -> dict[str, int] | None:
+    if len(active) != len(desired):
+        return None
+    rows_by_name = {row.get("roi_name"): row for row in active}
+    if len(rows_by_name) != len(active):
+        return None
+    result = {}
+    for roi in desired:
+        row = rows_by_name.get(roi["roi_name"])
+        if row is None:
+            return None
+        try:
+            if any(int(row[key]) != roi[key] for key in ("x1", "y1", "x2", "y2")):
+                return None
+            result[roi["roi_name"]] = int(row["roi_id"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RoiApiError("ROI 조회 결과의 좌표 또는 ID가 올바르지 않습니다.") from exc
+    return result
+
+
 def sync_rois(
     base_url: str,
     camera_code: str,
@@ -108,66 +150,71 @@ def sync_rois(
     timeout: float = 5.0,
     database_camera_id: int | None = None,
 ) -> tuple[RoiSyncResult, dict[str, int]]:
-    """Send changed thermal-coordinate ROIs through existing FastAPI routes."""
+    """Synchronize one camera's complete ROI set in a single DB transaction."""
+    rois = list(rois)
+    if not rois:
+        raise RoiApiError("ROI를 하나 이상 지정하세요.")
+    desired = []
+    names = set()
+    for roi in rois:
+        if not isinstance(roi.name, str) or not roi.name.strip():
+            raise RoiApiError("ROI 이름을 입력하세요.")
+        name = roi.name.strip()
+        if roi.name != name:
+            raise RoiApiError(f"ROI 이름의 앞뒤 공백을 제거하세요: {roi.name!r}")
+        if name.casefold() in names:
+            raise RoiApiError(f"중복된 ROI 이름입니다: {name}")
+        names.add(name.casefold())
+        try:
+            x1, y1, x2, y2 = int(roi.x1), int(roi.y1), int(roi.x2), int(roi.y2)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise RoiApiError(f"ROI 좌표가 올바르지 않습니다: {name}") from exc
+        if x1 < 0 or y1 < 0 or x1 >= x2 or y1 >= y2:
+            raise RoiApiError(f"ROI 좌표가 올바르지 않습니다: {name}")
+        desired.append({"roi_name": name, "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+
     camera_id = (
         int(database_camera_id)
         if database_camera_id is not None
-        else resolve_camera_id(
-            base_url, camera_code, camera_ip, timeout=timeout,
-        )
+        else resolve_camera_id(base_url, camera_code, camera_ip, timeout=timeout)
     )
-    payload = _get(base_url, "/api/rois", timeout)
-    rows = payload.get("rois", [])
-    if not isinstance(rows, list):
-        raise RoiApiError("ROI 조회 응답에 rois 목록이 없습니다.")
-
-    latest_by_name: dict[str, dict] = {}
-    for row in rows:
-        if not isinstance(row, dict) or int(row.get("camera_id", -1)) != camera_id:
-            continue
-        name = str(row.get("roi_name", ""))
-        if name not in latest_by_name or int(row.get("version", 1)) > int(
-            latest_by_name[name].get("version", 1)
-        ):
-            latest_by_name[name] = row
-
-    created = 0
-    unchanged = 0
-    roi_id_map: dict[str, int] = {}
-    for roi in rois:
-        name = str(roi.name)
-        coordinates = (int(roi.x1), int(roi.y1), int(roi.x2), int(roi.y2))
-        previous = latest_by_name.get(name)
-        if previous is not None:
-            old_coordinates = tuple(
-                int(previous[key]) for key in ("x1", "y1", "x2", "y2")
-            )
-            if old_coordinates == coordinates and bool(previous.get("enabled", True)):
-                unchanged += 1
-                roi_id_map[name] = int(previous["roi_id"])
-                continue
-            version = int(previous.get("version", 1)) + 1
-        else:
-            version = 1
-
-        result = _post(
-            base_url,
-            "/api/rois",
-            {
-                "camera_id": camera_id,
-                "roi_name": name,
-                "x1": coordinates[0],
-                "y1": coordinates[1],
-                "x2": coordinates[2],
-                "y2": coordinates[3],
-                "version": version,
-                "enabled": True,
-            },
-            timeout,
-        )
-        if result.get("status") != "created" or result.get("roi_id") is None:
-            raise RoiApiError(f"ROI 저장 응답을 확인할 수 없습니다: {result}")
-        created += 1
-        roi_id_map[name] = int(result["roi_id"])
+    before = _active_rois(_get(base_url, "/api/rois", timeout).get("rois"), camera_id)
+    batch = {
+        "camera_id": camera_id,
+        "expected_active_roi_ids": sorted(int(row["roi_id"]) for row in before),
+        "rois": desired,
+    }
+    try:
+        response = _post(base_url, "/api/rois/sync", batch, timeout)
+        roi_ids = response.get("roi_ids")
+        if response.get("status") != "updated" or not isinstance(roi_ids, dict):
+            raise RoiApiError("ROI 일괄 저장 응답이 올바르지 않습니다.")
+        if set(roi_ids) != {roi["roi_name"] for roi in desired}:
+            raise RoiApiError("ROI 일괄 저장 응답의 이름이 일치하지 않습니다.")
+        roi_id_map = {name: int(value) for name, value in roi_ids.items()}
+        if any(value <= 0 for value in roi_id_map.values()) or len(set(roi_id_map.values())) != len(roi_id_map):
+            raise RoiApiError("ROI 일괄 저장 응답의 DB ID가 올바르지 않습니다.")
+        created = int(response["created"])
+        unchanged = int(response["unchanged"])
+        if created < 0 or unchanged < 0 or created + unchanged != len(desired):
+            raise RoiApiError("ROI 일괄 저장 응답의 건수가 올바르지 않습니다.")
+    except (RoiApiError, KeyError, TypeError, ValueError) as exc:
+        # A lost response can follow a committed transaction. Read back the
+        # complete active set before deciding whether local settings may advance.
+        try:
+            after = _active_rois(_get(base_url, "/api/rois", timeout).get("rois"), camera_id)
+            roi_id_map = _matching_active_rois(after, desired)
+        except (RoiApiError, KeyError, TypeError, ValueError) as read_exc:
+            raise RoiApiError(
+                "ROI 저장 결과를 확인할 수 없습니다. DB 반영 여부를 확인한 뒤 다시 시도하세요."
+            ) from read_exc
+        if roi_id_map is None:
+            raise RoiApiError(
+                "ROI 저장 요청이 완료되지 않았거나 DB 활성 영역이 요청과 다릅니다. "
+                "DB 상태를 확인한 뒤 다시 시도하세요."
+            ) from exc
+        previous_ids = {int(row["roi_id"]) for row in before}
+        unchanged = sum(roi_id in previous_ids for roi_id in roi_id_map.values())
+        created = len(roi_id_map) - unchanged
 
     return RoiSyncResult(camera_id=camera_id, created=created, unchanged=unchanged), roi_id_map

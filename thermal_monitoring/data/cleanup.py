@@ -1,7 +1,7 @@
 """
 cleanup.py - 불필요 데이터셋 정리 모듈
 
-오래된 JPG/NPY 파일쌍, 고아 오버레이 이미지, 실패 복구 흔적을 삭제합니다.
+기록된 경로와 일치하는 오래된 Normal JPG/NPY 파일쌍을 삭제합니다.
 공장 대시보드의 자동 타이머에서는 호출하지 않습니다. 백업 확인과 명시적인
 dataset marker 생성 뒤 승인된 유지보수 절차에서만 사용합니다.
 
@@ -22,6 +22,7 @@ dataset marker 생성 뒤 승인된 유지보수 절차에서만 사용합니다
 """
 
 import csv
+import json
 import os
 import time
 import stat
@@ -30,10 +31,10 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 
 from ..logger import get_logger
+from .metadata_format import CSV_HEADER, LIVE_SOURCE, capture_hashes, row_hash
 
 _logger = get_logger("data.cleanup")
 
-_RELATIVE_SAVE_DIR = "thermal_dataset"
 _DEFAULT_RETENTION_DAYS = 2
 _DATASET_MARKER = ".robot-thermal-monitoring-dataset"
 _LEGACY_DATASET_MARKER = ".thermoguard-dataset"
@@ -181,13 +182,14 @@ def _refuse_cleanup(
     save_dir: str | os.PathLike[str],
     reason: str,
     log_callback=None,
+    *,
+    guidance: str = (
+        "Initialize the intended dataset explicitly with "
+        "initialize_dataset_marker(path) before enabling destructive cleanup."
+    ),
 ) -> CleanupResult:
     """Report a refusal before a cleanup operation can scan or remove files."""
-    message = (
-        f"[cleanup] REFUSED {operation} for '{save_dir}': {reason}. "
-        f"Initialize the intended dataset explicitly with "
-        f"initialize_dataset_marker(path) before enabling destructive cleanup."
-    )
+    message = f"[cleanup] REFUSED {operation} for '{save_dir}': {reason}. {guidance}"
     result.refused = True
     result.errors.append(message)
     _logger.error("%s", message)
@@ -209,31 +211,92 @@ def _parse_timestamp_from_filename(filename: str) -> datetime | None:
     return None
 
 
-def _load_alarm_bases(save_dir: str) -> set[str]:
-    """metadata.csv에서 Warning/Critical 이력이 있는 image_id 집합을 반환."""
+def _load_metadata_bases(save_dir: str) -> tuple[dict[str, tuple[str, str, dict]], set[str]]:
+    """Return intact live Normal rows and alarm IDs; legacy rows cannot authorize deletion."""
     csv_path = os.path.join(save_dir, "metadata.csv")
-    if not os.path.isfile(csv_path):
-        return set()
-    alarm_bases = set()
     try:
-        with open(csv_path, "r", encoding="utf-8") as f:
-            reader = csv.reader(f)
+        with open(csv_path, "r", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f, strict=True)
             headers = next(reader, None)
-            if headers is None:
-                return set()
-            try:
-                idx_id = headers.index("image_id")
-                idx_alarm = headers.index("alarm_level")
-            except ValueError:
-                return set()
+            required = ("image_id", "alarm_level", "image_path", "thermal_path")
+            if not headers or any(headers.count(name) != 1 for name in required):
+                raise ValueError("metadata.csv must contain unique ID, alarm and path columns")
+            indices = {name: headers.index(name) for name in required}
+            records: dict[str, list[tuple[str, str, str, bool, object]]] = {}
             for row in reader:
-                if len(row) <= max(idx_id, idx_alarm):
+                if not row:
                     continue
-                if row[idx_alarm] in ("Warning", "Critical"):
-                    alarm_bases.add(row[idx_id])
-    except Exception:
-        pass
-    return alarm_bases
+                if len(row) != len(headers) or not row[indices["image_id"]].strip():
+                    raise ValueError("metadata.csv contains a malformed row")
+                image_id = row[indices["image_id"]].strip()
+                trusted = False
+                hashes = None
+                if headers == CSV_HEADER and row[-3] == LIVE_SOURCE and row[-1] == row_hash(row[:-1]):
+                    try:
+                        snapshot = json.loads(row[-2])
+                        hashes = snapshot.get("capture_hashes") if isinstance(snapshot, dict) else None
+                        trusted = (
+                            isinstance(snapshot, dict)
+                            and snapshot.get("camera_code") == row[headers.index("camera_id")]
+                            and snapshot.get("robot_code") == row[headers.index("robot_id")]
+                            and isinstance(snapshot.get("policy"), dict)
+                            and isinstance(snapshot.get("rois"), list)
+                            and bool(snapshot["rois"])
+                            and isinstance(snapshot.get("roi_bounds"), list)
+                            and len(snapshot["roi_bounds"]) == 4
+                            and isinstance(hashes, dict)
+                            and set(hashes) == {"thermal_jpg", "thermal_npy"}
+                            and all(isinstance(value, str) and len(value) == 64
+                                    and all(char in "0123456789abcdef" for char in value)
+                                    for value in hashes.values())
+                        )
+                    except (ValueError, TypeError):
+                        trusted = False
+                record = (row[indices["alarm_level"]].strip(),
+                          row[indices["image_path"]], row[indices["thermal_path"]], trusted, hashes)
+                records.setdefault(image_id, []).append(record)
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        raise ValueError(f"metadata.csv cannot be safely read ({type(exc).__name__})") from exc
+
+    normal = {}
+    alarms = set()
+    for image_id, entries in records.items():
+        if any(status in {"Warning", "Critical"} for status, _, _, _, _ in entries):
+            alarms.add(image_id)
+        if len(entries) != 1:
+            continue
+        status, image_path, thermal_path, trusted, hashes = entries[0]
+        if trusted and status == "Normal" and all(_safe_relative_path(p) for p in (image_path, thermal_path)):
+            normal[image_id] = (image_path, thermal_path, hashes)
+    return normal, alarms
+
+
+def _safe_relative_path(path: str) -> bool:
+    """Reject missing, absolute, drive-qualified and noncanonical metadata paths."""
+    drive, _ = os.path.splitdrive(path)
+    parts = path.replace("\\", "/").split("/")
+    return bool(path) and not drive and not os.path.isabs(path) and all(
+        part not in {"", ".", ".."} for part in parts
+    )
+
+
+def _verified_normal_bases(save_dir, records, thermal_jpgs, npys, visual_jpgs, ambiguous_bases):
+    """Require the recorded pair and any visual file to belong to the same folder."""
+    verified = set()
+    for base, (image_path, thermal_path, _hashes) in records.items():
+        if base in ambiguous_bases or base not in thermal_jpgs or base not in npys:
+            continue
+        jpg, npy = thermal_jpgs[base], npys[base]
+        paths = [jpg, npy]
+        if base in visual_jpgs:
+            paths.append(visual_jpgs[base])
+        if (os.path.relpath(jpg, save_dir) != image_path
+                or os.path.relpath(npy, save_dir) != thermal_path
+                or len({os.path.dirname(path) for path in paths}) != 1
+                or any(not stat.S_ISREG(os.lstat(path).st_mode) for path in paths)):
+            continue
+        verified.add(base)
+    return verified
 
 
 def _get_file_size(path: str) -> int:
@@ -243,27 +306,69 @@ def _get_file_size(path: str) -> int:
         return 0
 
 
+def _remove_pair(base, jpg, npy, result, log_callback, expected_hashes):
+    """Count only files actually removed and report incomplete pairs explicitly."""
+    try:
+        matches = capture_hashes(jpg, npy) == expected_hashes
+    except OSError as exc:
+        result.errors.append(f"Cannot verify capture files for {base}: {exc}")
+        _log(f"  PRESERVED {base}: capture files could not be verified", log_callback, result.messages)
+        return
+    if not matches:
+        result.errors.append(f"Capture files changed since analysis: {base}")
+        _log(f"  PRESERVED {base}: capture files changed since analysis", log_callback, result.messages)
+        return
+    removed = 0
+    for path in (jpg, npy):
+        size = _get_file_size(path)
+        try:
+            os.remove(path)
+        except OSError as exc:
+            result.errors.append(f"Failed to remove {path}: {exc}")
+        else:
+            result.freed_bytes += size
+            removed += 1
+    if removed == 2:
+        result.removed_pairs += 1
+        _log(f"  REMOVED {base}", log_callback, result.messages)
+    else:
+        state = "PARTIAL" if removed else "FAILED"
+        _log(f"  {state} {base}: {removed}/2 files removed", log_callback, result.messages)
+
+
 def _scan_recursive(save_dir: str):
     """재귀적으로 데이터셋 디렉토리를 스캔. dict 값은 전체 경로."""
     thermal_jpgs: dict[str, str] = {}
     npys: dict[str, str] = {}
     visual_jpgs: dict[str, str] = {}
     overlays: list[str] = []
-    try:
-        for root, _dirs, files in os.walk(save_dir):
-            for name in files:
-                full = os.path.join(root, name)
-                if name.endswith("_thermal.npy"):
-                    npys[name.replace("_thermal.npy", "")] = full
-                elif name.endswith("_visual.jpg"):
-                    visual_jpgs[name.replace("_visual.jpg", "")] = full
-                elif name.endswith("_overlay.jpg"):
-                    overlays.append(full)
-                elif name.endswith(".jpg"):
-                    thermal_jpgs[name.replace(".jpg", "")] = full
-    except OSError:
-        pass
-    return thermal_jpgs, npys, visual_jpgs, overlays
+    overlay_bases: set[str] = set()
+    ambiguous_bases: set[str] = set()
+
+    def record(paths: dict[str, str], base: str, path: str) -> None:
+        if base in paths:
+            ambiguous_bases.add(base)
+        paths[base] = path
+
+    def raise_scan_error(error: OSError) -> None:
+        raise error
+
+    for root, _dirs, files in os.walk(save_dir, onerror=raise_scan_error):
+        for name in files:
+            full = os.path.join(root, name)
+            if name.endswith("_thermal.npy"):
+                record(npys, name.replace("_thermal.npy", ""), full)
+            elif name.endswith("_visual.jpg"):
+                record(visual_jpgs, name.replace("_visual.jpg", ""), full)
+            elif name.endswith("_overlay.jpg"):
+                base = name.replace("_overlay.jpg", "")
+                if base in overlay_bases:
+                    ambiguous_bases.add(base)
+                overlay_bases.add(base)
+                overlays.append(full)
+            elif name.endswith(".jpg"):
+                record(thermal_jpgs, name.replace(".jpg", ""), full)
+    return thermal_jpgs, npys, visual_jpgs, overlays, ambiguous_bases
 
 
 def run_cleanup(
@@ -275,19 +380,23 @@ def run_cleanup(
     오래된 파일과 고아 데이터를 정리합니다.
 
     삭제 대상:
-      1. retention_days보다 오래된 JPG+NPY 쌍
-      2. JPG가 없는 고아 NPY
-      3. NPY가 없는 고아 JPG
-      4. 대응하는 원본 쌍이 없는 오버레이 이미지
+      1. metadata에서 Normal로 확인된 오래된 JPG+NPY 쌍
+    기록 경로와 일치하지 않는 파일 및 고아 파일은 보존합니다.
     """
     result = CleanupResult()
 
     if save_dir is None:
         try:
-            from ..config import load_config
-            save_dir = load_config().paths.dataset_dir
-        except Exception:
-            save_dir = _RELATIVE_SAVE_DIR
+            from ..config import load_config, resolve_runtime_path
+            save_dir = str(resolve_runtime_path(load_config().paths.dataset_dir))
+        except Exception as exc:
+            return _refuse_cleanup(
+                result,
+                "retention cleanup",
+                "<configured dataset>",
+                f"cannot resolve configured dataset ({type(exc).__name__}: {exc})",
+                log_callback,
+            )
 
     approved_save_dir, refusal_reason = _approved_dataset_dir(save_dir)
     if refusal_reason:
@@ -305,16 +414,46 @@ def run_cleanup(
          log_callback, result.messages)
     _log(f"[cleanup] Scanning: {save_dir}", log_callback, result.messages)
 
-    thermal_jpgs, npys, visual_jpgs, overlays = _scan_recursive(save_dir)
+    try:
+        normal_records, alarm_bases = _load_metadata_bases(save_dir)
+    except ValueError as exc:
+        return _refuse_cleanup(
+            result, "retention cleanup", save_dir, str(exc), log_callback,
+            guidance="Review metadata.csv before running cleanup.",
+        )
 
-    # 1. 오래된 Normal 쌍만 삭제 (Warning/Critical 이력 보존)
-    alarm_bases = _load_alarm_bases(save_dir)
+    try:
+        thermal_jpgs, npys, visual_jpgs, overlays, ambiguous_bases = _scan_recursive(save_dir)
+    except OSError as exc:
+        return _refuse_cleanup(
+            result, "retention cleanup", save_dir, f"cannot scan dataset ({type(exc).__name__})",
+            log_callback, guidance="Check dataset access before running cleanup.",
+        )
+    try:
+        normal_bases = _verified_normal_bases(
+            save_dir, normal_records, thermal_jpgs, npys, visual_jpgs, ambiguous_bases
+        )
+    except OSError as exc:
+        return _refuse_cleanup(
+            result, "retention cleanup", save_dir, f"cannot verify files ({type(exc).__name__})",
+            log_callback, guidance="Check dataset access before running cleanup.",
+        )
+    if ambiguous_bases:
+        _log(f"[cleanup] Preserved {len(ambiguous_bases)} duplicated image ID(s)",
+             log_callback, result.messages)
+
+    # 1. 오래된 Normal 쌍만 삭제 (Warning/Critical 및 미확인 이력 보존)
     paired = set(thermal_jpgs.keys()) & set(npys.keys())
     old_normal = []
     for base in paired:
         ts = _parse_timestamp_from_filename(base)
-        if ts and ts < cutoff and base not in alarm_bases:
+        if ts and ts < cutoff and base in normal_bases:
             old_normal.append(base)
+
+    unknown_bases = paired - normal_bases - alarm_bases
+    if unknown_bases:
+        _log(f"[cleanup] Preserved {len(unknown_bases)} pair(s) with missing, unclear, or mismatched metadata",
+             log_callback, result.messages)
 
     old_alarm_skipped = 0
     for base in paired:
@@ -331,59 +470,17 @@ def run_cleanup(
     if old_normal:
         _log(f"[cleanup] Removing {len(old_normal)} expired Normal pair(s)...", log_callback, result.messages)
         for base in old_normal:
-            paths = [
-                thermal_jpgs[base],
-                npys[base],
-            ]
-            if base in visual_jpgs:
-                paths.append(visual_jpgs[base])
-            for p in paths:
-                try:
-                    result.freed_bytes += _get_file_size(p)
-                    os.remove(p)
-                    result.removed_pairs += 1
-                except OSError as e:
-                    result.errors.append(f"Failed to remove {p}: {e}")
-            _log(f"  REMOVED {base}", log_callback, result.messages)
+            _remove_pair(base, thermal_jpgs[base], npys[base], result, log_callback, normal_records[base][2])
 
-    # 2. 고아 NPY (JPG 없는)
-    orphan_npy = set(npys.keys()) - set(thermal_jpgs.keys())
-    for base in orphan_npy:
-        p = npys[base]
-        try:
-            result.freed_bytes += _get_file_size(p)
-            os.remove(p)
-            result.removed_orphan_npy += 1
-        except OSError as e:
-            result.errors.append(f"Failed to remove orphan NPY {p}: {e}")
-    if orphan_npy:
-        _log(f"[cleanup] Removed {len(orphan_npy)} orphan NPY(s)", log_callback, result.messages)
-
-    # 3. 고아 JPG (NPY 없는)
-    orphan_jpg = set(thermal_jpgs.keys()) - set(npys.keys())
-    for base in orphan_jpg:
-        p = thermal_jpgs[base]
-        try:
-            result.freed_bytes += _get_file_size(p)
-            os.remove(p)
-            result.removed_orphan_jpg += 1
-        except OSError as e:
-            result.errors.append(f"Failed to remove orphan JPG {p}: {e}")
-    if orphan_jpg:
-        _log(f"[cleanup] Removed {len(orphan_jpg)} orphan JPG(s)", log_callback, result.messages)
-
-    # 4. 대응 쌍 없는 오버레이
-    for p in overlays:
-        base = os.path.basename(p).replace("_overlay.jpg", "")
-        if base not in paired and base not in thermal_jpgs:
-            try:
-                result.freed_bytes += _get_file_size(p)
-                os.remove(p)
-                result.removed_overlay += 1
-            except OSError as e:
-                result.errors.append(f"Failed to remove overlay {p}: {e}")
-    if result.removed_overlay > 0:
-        _log(f"[cleanup] Removed {result.removed_overlay} orphan overlay(s)", log_callback, result.messages)
+    # CSV에는 오버레이 경로가 없고 고아 파일은 쌍을 입증할 수 없으므로 보존한다.
+    orphan_npy = set(npys) - set(thermal_jpgs)
+    orphan_jpg = set(thermal_jpgs) - set(npys)
+    if orphan_npy or orphan_jpg or overlays:
+        _log(
+            f"[cleanup] Preserved {len(orphan_npy) + len(orphan_jpg)} orphan file(s) "
+            f"and {len(overlays)} overlay(s)",
+            log_callback, result.messages,
+        )
 
     # 빈 서브디렉토리 정리 (날짜/블록 폴더)
     _remove_empty_subdirs(save_dir, log_callback, result.messages)
@@ -394,7 +491,8 @@ def run_cleanup(
 
     freed_mb = result.freed_bytes / (1024 * 1024)
     summary = (
-        f"[cleanup] Done — Normal pairs removed: {result.removed_pairs}, "
+        f"[cleanup] {'Completed with errors' if result.errors else 'Done'} — "
+        f"Normal pairs removed: {result.removed_pairs}, "
         f"alarm history preserved: {result.preserved_alarms}, "
         f"orphan NPY: {result.removed_orphan_npy}, "
         f"orphan JPG: {result.removed_orphan_jpg}, "
@@ -418,19 +516,25 @@ def run_remove_normal_pairs(
     save_dir: str | None = None,
     log_callback=None,
 ) -> CleanupResult:
-    """Normal 상태인 모든 쌍(thermal JPG + NPY + visual JPG)을 삭제.
+    """Normal 상태인 thermal JPG + NPY 쌍을 삭제하고 visual JPG는 보존한다.
     
-    Warning/Critical 이력이 있는 image_id만 보존하고,
-    나머지 Normal 쌍은 모두 제거한다.
+    metadata에서 Normal로 확인된 쌍만 제거한다.
+    Warning/Critical, 미확인, 상충 이력이 있는 쌍은 보존한다.
     """
     result = CleanupResult()
 
     if save_dir is None:
         try:
-            from ..config import load_config
-            save_dir = load_config().paths.dataset_dir
-        except Exception:
-            save_dir = _RELATIVE_SAVE_DIR
+            from ..config import load_config, resolve_runtime_path
+            save_dir = str(resolve_runtime_path(load_config().paths.dataset_dir))
+        except Exception as exc:
+            return _refuse_cleanup(
+                result,
+                "Normal-pair cleanup",
+                "<configured dataset>",
+                f"cannot resolve configured dataset ({type(exc).__name__}: {exc})",
+                log_callback,
+            )
 
     approved_save_dir, refusal_reason = _approved_dataset_dir(save_dir)
     if refusal_reason:
@@ -441,13 +545,47 @@ def run_remove_normal_pairs(
         _logger.info("Skip normal-pair removal: '%s' not found", save_dir)
         return result
 
-    alarm_bases = _load_alarm_bases(save_dir)
-    thermal_jpgs, npys, visual_jpgs, _overlays = _scan_recursive(save_dir)
+    try:
+        normal_records, alarm_bases = _load_metadata_bases(save_dir)
+    except ValueError as exc:
+        return _refuse_cleanup(
+            result, "Normal-pair cleanup", save_dir, str(exc), log_callback,
+            guidance="Review metadata.csv before running cleanup.",
+        )
+    try:
+        thermal_jpgs, npys, visual_jpgs, _overlays, ambiguous_bases = _scan_recursive(save_dir)
+    except OSError as exc:
+        return _refuse_cleanup(
+            result, "Normal-pair cleanup", save_dir, f"cannot scan dataset ({type(exc).__name__})",
+            log_callback, guidance="Check dataset access before running cleanup.",
+        )
+    try:
+        confirmed_normal = _verified_normal_bases(
+            save_dir, normal_records, thermal_jpgs, npys, visual_jpgs, ambiguous_bases
+        )
+    except OSError as exc:
+        return _refuse_cleanup(
+            result, "Normal-pair cleanup", save_dir, f"cannot verify files ({type(exc).__name__})",
+            log_callback, guidance="Check dataset access before running cleanup.",
+        )
+    if ambiguous_bases:
+        _log(f"[cleanup] Preserved {len(ambiguous_bases)} duplicated image ID(s)",
+             log_callback, result.messages)
     paired = set(thermal_jpgs.keys()) & set(npys.keys())
 
-    normal_bases = sorted(paired - alarm_bases)
+    normal_bases = sorted(paired & confirmed_normal)
+    unknown_bases = paired - confirmed_normal - alarm_bases
+    result.preserved_alarms = len(alarm_bases & paired)
+    if unknown_bases:
+        _log(f"[cleanup] Preserved {len(unknown_bases)} pair(s) with missing, unclear, or mismatched metadata",
+             log_callback, result.messages)
     if not normal_bases:
-        _log("[cleanup] No Normal pairs to remove.", log_callback, result.messages)
+        _log(
+            f"[cleanup] No confirmed Normal pairs to remove; "
+            f"preserved {result.preserved_alarms} alarm pair(s).",
+            log_callback,
+            result.messages,
+        )
         return result
 
     _log(f"[cleanup] Normal-pair cleanup: removing {len(normal_bases)} Normal pair(s), "
@@ -457,19 +595,7 @@ def run_remove_normal_pairs(
                  len(normal_bases), len(alarm_bases & paired))
 
     for base in normal_bases:
-        paths = [
-            thermal_jpgs[base],
-            npys[base],
-        ]
-        if base in visual_jpgs:
-            paths.append(visual_jpgs[base])
-        for p in paths:
-            try:
-                result.freed_bytes += _get_file_size(p)
-                os.remove(p)
-                result.removed_pairs += 1
-            except OSError as e:
-                result.errors.append(f"Failed to remove {p}: {e}")
+        _remove_pair(base, thermal_jpgs[base], npys[base], result, log_callback, normal_records[base][2])
 
     for err in result.errors:
         _log(f"[cleanup] ERROR: {err}", log_callback, result.messages)
@@ -478,7 +604,8 @@ def run_remove_normal_pairs(
     _remove_empty_subdirs(save_dir, log_callback, result.messages)
 
     freed_mb = result.freed_bytes / (1024 * 1024)
-    _log(f"[cleanup] Normal-pair removal done — {len(normal_bases)} pairs, "
+    status = "completed with errors" if result.errors else "done"
+    _log(f"[cleanup] Normal-pair removal {status} — {result.removed_pairs} pairs, "
          f"freed: {freed_mb:.1f} MB",
          log_callback, result.messages)
 
@@ -495,7 +622,7 @@ def remove_normal_pairs_if_due(
     if (now - _last_normal_removal_time) < _NORMAL_REMOVAL_INTERVAL_SEC:
         return None
     result = run_remove_normal_pairs(save_dir=save_dir, log_callback=log_callback)
-    if not result.refused:
+    if not result.refused and not result.errors:
         _last_normal_removal_time = now
     return result
 
@@ -546,6 +673,6 @@ def run_cleanup_if_due(
     if (now - _last_cleanup_time) < _CLEANUP_INTERVAL_SEC:
         return None
     result = run_cleanup(save_dir=save_dir, retention_days=retention_days, log_callback=log_callback)
-    if not result.refused:
+    if not result.refused and not result.errors:
         _last_cleanup_time = now
     return result

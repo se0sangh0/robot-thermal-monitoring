@@ -25,7 +25,6 @@ import requests
 
 from ..config import (
     AppConfig,
-    bounded_backend_timeout,
     factory_mode_enabled,
     load_config,
     resolve_runtime_path,
@@ -115,10 +114,6 @@ class CaptureSession:
         # 카메라를 다시 치지 않고 최신 프레임을 재사용할 수 있게 노출한다.
         self._last_pair: tuple[str | None, str | None] = (None, None)
         self._last_pair_lock = threading.Lock()
-        self._backend_enabled = cfg.backend.enabled
-        self._backend_url = cfg.backend.url
-        self._backend_timeout = bounded_backend_timeout(cfg.backend.timeout_sec)
-        self._db_camera_id = cfg.identity.db_camera_id
         # GUI-UPDATE: cam_ip 인자가 None이어도 config에서 확정된 self.cam_ip를 사용한다.
         self._urls = {
             "thermal": camera_image_url(self.cam_ip),
@@ -126,16 +121,6 @@ class CaptureSession:
         }
         _log.info("CaptureSession initialized: ip=%s mode=%s interval=%.1fs save_dir=%s",
                   self.cam_ip, self.mode, self.interval, self.save_dir)
-
-    def _report_connection_status_async(self, status: str) -> None:
-        """Keep optional DB status reporting out of the capture shutdown path."""
-
-        threading.Thread(
-            target=self._report_connection_status,
-            args=(status,),
-            name="capture-status-report",
-            daemon=True,
-        ).start()
 
     def _log(self, msg: str):
         if self.log_callback:
@@ -150,18 +135,6 @@ class CaptureSession:
                 callback(state, detail)
             except Exception:
                 _log.debug("capture status callback failed", exc_info=True)
-
-    def _report_connection_status(self, status: str) -> None:
-        if not self._backend_enabled or self._db_camera_id is None:
-            return
-        try:
-            requests.patch(
-                f"{self._backend_url}/api/cameras/{self._db_camera_id}/status",
-                json={"connection_status": status},
-                timeout=self._backend_timeout,
-            )
-        except requests.RequestException:
-            _log.debug("camera status API unavailable", exc_info=True)
 
     def start(self):
         if factory_mode_enabled() and not dashboard_runtime_authorized():
@@ -574,7 +547,6 @@ class CaptureSession:
             if saved_thermal:
                 if not self._was_connected:
                     _log.info("Camera connection restored: %s", self.cam_ip)
-                    self._report_connection_status_async("connected")
                     self._was_connected = True
                     self._notify_status("recovered", "thermal capture recovered")
                 self._consecutive_failures = 0
@@ -591,7 +563,6 @@ class CaptureSession:
                     self._was_connected
                     and self._consecutive_failures >= _DISCONNECT_FAILURE_THRESHOLD
                 ):
-                    self._report_connection_status_async("disconnected")
                     self._was_connected = False
                     self._notify_status(
                         "disconnected",

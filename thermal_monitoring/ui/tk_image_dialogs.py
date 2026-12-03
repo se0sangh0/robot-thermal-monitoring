@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from copy import deepcopy
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
@@ -11,7 +12,10 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from ..config import RoiEntry, load_config, resolve_runtime_path, save_collection_config
+from ..config import (
+    RoiEntry, factory_mode_enabled, load_config, require_approved_config, resolve_runtime_path,
+    save_collection_config,
+)
 
 
 try:
@@ -212,12 +216,13 @@ def _roi_values(entry) -> tuple[str, int, int, int, int]:
 
 
 class RoiTkDialog:
-    def __init__(self, parent, thermal_path: str, visual_path: str, save_handler=None):
+    def __init__(self, parent, thermal_path: str, visual_path: str, *, expected_config=None):
         self.parent = parent
         # This dialog is launched only by the validated dashboard.  Never fall
         # back to legacy migration/default creation if its approved config was
         # removed or damaged while the dashboard is open.
-        self.cfg = load_config(force_reload=True)
+        self.cfg = load_config(force_reload=True, strict=factory_mode_enabled(), reject_invalid=True, require_existing=True, cache_result=False)
+        require_approved_config(self.cfg, expected_config)
         self.thermal_path = thermal_path
         self.visual_path = visual_path
         self.result = False
@@ -229,7 +234,6 @@ class RoiTkDialog:
         self.photo = None
         self.image_rect: ImageRect | None = None
         self._redraw_id = None
-        self.save_handler = save_handler
 
         homography_path = resolve_runtime_path(self.cfg.paths.homography_path)
         if not homography_path.exists():
@@ -577,7 +581,16 @@ class RoiTkDialog:
             initialvalue=f"ROI-{len(self.rois) + 1}",
             parent=self.win,
         )
-        if not name:
+        if name is None:
+            return
+        if not name.strip() or name != name.strip():
+            messagebox.showwarning("ROI 설정", "이름을 입력하고 앞뒤 공백을 제거하세요.", parent=self.win)
+            return
+        if len(name) > 191:
+            messagebox.showwarning("ROI 설정", "ROI 이름은 191자 이하여야 합니다.", parent=self.win)
+            return
+        if any(str(roi["name"]).strip().casefold() == name.casefold() for roi in self.rois):
+            messagebox.showwarning("ROI 설정", f"이미 사용 중인 ROI 이름입니다: {name}", parent=self.win)
             return
         self._snapshot()
         self.rois.append({
@@ -618,6 +631,17 @@ class RoiTkDialog:
         if not self.rois:
             messagebox.showwarning("ROI 설정", "ROI를 하나 이상 지정하세요.", parent=self.win)
             return
+        names = [str(roi["name"]).strip() for roi in self.rois]
+        if any(str(roi["name"]) != name for roi, name in zip(self.rois, names)):
+            messagebox.showwarning("ROI 설정", "이름에 앞뒤 공백이 있는 ROI를 삭제하고 다시 추가한 뒤 저장하세요.", parent=self.win)
+            return False
+        if any(len(name) > 191 for name in names):
+            messagebox.showwarning("ROI 설정", "ROI 이름은 191자 이하여야 합니다.", parent=self.win)
+            return False
+        normalized_names = [name.casefold() for name in names]
+        if not all(names) or len(normalized_names) != len(set(normalized_names)):
+            messagebox.showwarning("ROI 설정", "ROI 이름은 비워 두거나 중복할 수 없습니다.", parent=self.win)
+            return False
         entries = []
         for roi in self.rois:
             # hull boundary check: 네 꼭짓점이 모두 hull 안에 있어야 통과
@@ -662,31 +686,22 @@ class RoiTkDialog:
             ))
         if not entries:
             return False
-        if self.save_handler is not None:
-            try:
-                self.save_handler(entries)
-            except Exception as exc:
-                messagebox.showerror(
-                    "ROI DB 저장 실패",
-                    "ROI를 데이터베이스에 저장하지 못했습니다.\n"
-                    "입력한 영역은 유지되므로 연결 상태를 확인한 뒤 다시 저장하세요.\n\n"
-                    f"{exc}",
-                    parent=self.win,
-                )
-                return
-        self.cfg.roi.rois = entries
+        candidate = deepcopy(self.cfg)
+        candidate.roi.rois = entries
         first = entries[0]
-        self.cfg.roi.x1, self.cfg.roi.y1 = first.x1, first.y1
-        self.cfg.roi.x2, self.cfg.roi.y2 = first.x2, first.y2
+        candidate.roi.x1, candidate.roi.y1 = first.x1, first.y1
+        candidate.roi.x2, candidate.roi.y2 = first.x2, first.y2
         try:
-            save_collection_config(self.cfg)
+            save_collection_config(candidate, require_unchanged=True)
         except Exception as exc:
             messagebox.showerror(
                 "ROI 저장 실패",
-                f"config.json 저장 중 오류가 발생했습니다.\n{exc}",
+                "설정 파일을 저장하지 못했습니다. 저장 경로를 확인하고 다시 저장하세요.\n\n"
+                f"{exc}",
                 parent=self.win,
             )
             return
+        self.cfg = candidate
         self.result = True
         self.close()
 
@@ -703,11 +718,12 @@ def show_roi_dialog(
     parent,
     thermal_path: str,
     visual_path: str,
-    save_handler=None,
+    *,
+    expected_config=None,
 ) -> bool:
     return RoiTkDialog(
         parent,
         thermal_path,
         visual_path,
-        save_handler=save_handler,
+        expected_config=expected_config,
     ).show()

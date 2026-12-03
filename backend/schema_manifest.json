@@ -1,0 +1,8 @@
+{
+  "schema_version": 2,
+  "required_tables": [
+    "captures",
+    "measurements",
+    "events"
+  ]
+}

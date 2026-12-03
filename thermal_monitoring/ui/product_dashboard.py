@@ -1,15 +1,16 @@
-﻿"""현장 관리자용 상품형 열화상 모니터링 대시보드."""
+"""현장 관리자용 상품형 열화상 모니터링 대시보드."""
 
 from __future__ import annotations
 
 import math
+import hashlib
 import os
 import queue
 import re
 import threading
 import time
-from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,40 +22,55 @@ import tkinter as tk
 from PIL import Image, ImageTk
 from tkinter import filedialog, messagebox, ttk
 
-from ..analysis.overlay import create_overlay, create_visual_roi_overlay
-from ..analysis.roi import (
-    RoiResult,
-    load_roi_config,
-    extract_all_rois_from_npy,
-    _get_roi_bounds_list,
-    merge_roi_hotspot_centroids,
-)
-from ..analysis.threshold import (
-    MonitorState,
-    Status,
-    evaluate_rois_with_state,
-    apply_roi_state_updates,
-)
+from ..analysis.frame_service import commit_alarm_result
+from ..analysis.roi import RoiResult
+from ..analysis.threshold import MonitorState, Status
 from ..capture.capture import CaptureSession, camera_image_url
 from ..data import pairs
-from ..data.metadata import run_metadata
-from ..data.pairs import capture_time_from_file, latest_analysis_pair
-from ..data.quality import assess_image_quality
+from ..data.metadata import record_live_metadata
 from ..config import (
-    PROJECT_ROOT,
     ConfigValidationError,
     bounded_backend_timeout,
     factory_mode_enabled,
     load_config,
     resolve_runtime_path,
-    save_collection_config,
     validate_config,
 )
 from ..logger import get_logger
-from ..runtime_lock import DashboardInstanceLock, dashboard_runtime_scope
-from .telegram_dispatcher import TelegramDispatcher
+from ..monitoring.capture_session import create_capture_session
+from ..monitoring.frame_acceptance import CaptureHistory, accept_capture
+from ..monitoring.frame_analysis import analyze_latest, capture_and_analyze
+from ..runtime_lock import (
+    DashboardInstanceLock,
+    dashboard_runtime_scope,
+    default_user_lock_path,
+)
+from ..services.settings_service import build_settings_plan, save_settings
+from ..services.history_api import (
+    acknowledge_backend_alert, fetch_alert_history, fetch_temperature_history,
+    persist_operation_log,
+)
+from ..services.telegram_dispatcher import TelegramDispatcher
+from ..services.measurement_recorder import MeasurementRecorder
 
 _file_log = get_logger("tools.dashboard")
+
+
+def _backend_scope(cfg):
+    """Identify the active history source; a disabled backend has no source."""
+    if not cfg.backend.enabled:
+        return None
+    return str(cfg.backend.url).rstrip("/")
+
+
+def _load_dashboard_config():
+    """Validate the configuration before creating a capture session."""
+    cfg = load_config(
+        force_reload=True, strict=factory_mode_enabled(), reject_invalid=True,
+        allow_legacy_migration=False,
+    )
+    validate_config(cfg, collection_mode=True)
+    return cfg
 
 # Legacy PySpin support is deliberately lazy and is not imported by the
 # supported HTTP REST + ExifTool dashboard path.  Keeping the symbol allows a
@@ -131,14 +147,10 @@ class ProductDashboard:
         # Portable/development data collection keeps the permissive first-run
         # loader. An approved factory release re-validates the exact config
         # after preflight and before creating any camera-owning objects.
-        self.cfg = load_config(
-            force_reload=True,
-            strict=factory_mode_enabled(),
-        )
+        self.cfg = _load_dashboard_config()
         self.lifecycle = "running"  # running -> closing -> closed
         self.monitoring = False
         self.capture_paused_by_user = False
-        self._commissioning_block_announced = False
         self.capture: Optional[CaptureSession] = None
         self._stopping_capture: Optional[CaptureSession] = None
         self._restart_after_capture_stop = False
@@ -149,6 +161,8 @@ class ProductDashboard:
         self.state = MonitorState(
             alarm_cooldown=float(self.cfg.monitoring.alarm_cooldown_sec)
         )
+        self._alarm_state_lock = threading.Lock()
+        self._last_alarm_capture_id: Optional[str] = None
         self.metrics = RuntimeMetrics()
         self.latest_result: Optional[RoiResult] = None
         self.latest_status = Status.NORMAL          # 표시용(raw) 이전 상태
@@ -174,11 +188,25 @@ class ProductDashboard:
         self._operating_log_opening = False
         self.settings_dialog: Optional[SettingsDialog] = None
         self.temperature_history: list[tuple[datetime, float]] = []
+        self._local_temperature_history: list[tuple[datetime, float]] = []
+        self._history_backend_scope = _backend_scope(self.cfg)
         self.trend_period_var = tk.StringVar(value="7일")
         self.trend_history_hours = 168
         self._last_history_capture: Optional[datetime] = None
         self._last_alert_capture: Optional[datetime] = None
-        self.telegram = TelegramDispatcher(self)
+        self._backend_ack_aliases: dict[str, str] = {}
+        self.telegram = TelegramDispatcher(
+            get_backend_url=lambda: self.cfg.backend.url,
+            on_log=self._on_telegram_log,
+        )
+        self.measurement_recorder = MeasurementRecorder(
+            get_config=lambda: self.cfg,
+            metrics=self.metrics,
+            record_api_result=self._record_api_result,
+            op_log=self._on_telegram_log,
+            trace=lambda message, *args: _file_log.debug("[MEASUREMENT] " + message, *args),
+            on_link=self._on_measurement_link,
+        )
         self._trend_hover_points: list[tuple[float, float, datetime, float]] = []
         # 최근 화면 품질을 기준으로 정상률을 계산한다. 누적 전체 기준보다
         # 현재 발생한 영상 이상이 즉시 수치에 반영된다.
@@ -213,6 +241,7 @@ class ProductDashboard:
         self._analysis_running = False
         self._analysis_pending = False
         self._analysis_generation = 0
+        self._settings_generation = 0
         self._manual_capture_running = False
 
         self._last_integrity_check = 0.0
@@ -278,6 +307,12 @@ class ProductDashboard:
             return False
         ui_queue.put(callback)
         return True
+
+    def _on_telegram_log(self, result: str, detail: str) -> None:
+        self._post_to_ui(lambda: self._add_operating_log("Telegram", result, detail))
+
+    def _on_measurement_link(self, event_id, alert_id) -> None:
+        self._post_to_ui(lambda: self._link_backend_alert(event_id, alert_id))
 
     def _drain_ui_queue(self) -> None:
         self._ui_dispatch_timer = None
@@ -748,7 +783,20 @@ class ProductDashboard:
             return
         if event.get("ack_pending") or event.get("backend_pending"):
             return
-        if event.get("backend_id") and self.cfg.backend.enabled:
+        if event.get("backend_id"):
+            if not self.cfg.backend.enabled:
+                messagebox.showerror(
+                    "알림 확인", "DB에 저장된 알림입니다. DB 연결을 활성화한 뒤 확인하세요.",
+                    parent=self.root,
+                )
+                return
+            current_url = str(self.cfg.backend.url).rstrip("/")
+            if event.get("_backend_url", current_url) != current_url:
+                messagebox.showerror(
+                    "알림 확인", "이 알림은 다른 DB 서버에 저장되었습니다. 해당 서버에 연결한 뒤 확인하세요.",
+                    parent=self.root,
+                )
+                return
             event["ack_pending"] = True
             self._add_operating_log(
                 "알림",
@@ -1141,27 +1189,17 @@ class ProductDashboard:
         self.monitoring = True
         self.capture_toggle_button.configure(text="■  촬영 정지", state="normal")
 
-        probe_state = {"elevated": False}
-
-        def _probe_callback(max_temp: float) -> bool:
-            threshold = (
-                float(self.cfg.roi.baseline_temp)
-                + float(self.cfg.roi.warning_delta)
-            )
-            elevated = max_temp >= threshold
-            if elevated and not probe_state["elevated"]:
-                self._post_to_ui(
-                    lambda temp=max_temp, limit=threshold: (
-                        self._add_operating_log(
-                            "HTTP 프로브",
-                            "경고",
-                            f"{temp:.1f}°C (threshold {limit:.1f}°C) - 즉시 전체 촬영",
-                        ),
-                        self._schedule_refresh(100),
-                    )
+        def _on_elevated(max_temp: float, threshold: float) -> None:
+            self._post_to_ui(
+                lambda temp=max_temp, limit=threshold: (
+                    self._add_operating_log(
+                        "HTTP 프로브",
+                        "경고",
+                        f"{temp:.1f}°C (threshold {limit:.1f}°C) - 즉시 전체 촬영",
+                    ),
+                    self._schedule_refresh(100),
                 )
-            probe_state["elevated"] = elevated
-            return elevated
+            )
 
         def _status_callback(state: str, detail: str) -> None:
             self._post_to_ui(
@@ -1171,17 +1209,14 @@ class ProductDashboard:
                 )
             )
 
-        self.capture = CaptureSession(
-            cam_ip=self.cfg.camera.ip, mode=self.cfg.tools.mode,
-            interval=float(self.cfg.camera.capture_interval_sec),
-            probe_interval=float(self.cfg.camera.warning_interval_sec),
-            save_dir=self.cfg.paths.dataset_dir, log_callback=self._capture_log,
-            probe_callback=_probe_callback,
-            status_callback=_status_callback,
-            cfg=self.cfg,
+        self.capture = create_capture_session(
+            lambda: self.cfg,
+            on_log=self._capture_log,
+            on_status=_status_callback,
+            on_elevated=_on_elevated,
         )
-        self.capture.start()
         self._capture_started_at = datetime.now()
+        self.capture.start()
         self._capture_stale_announced = False
 
     def toggle_capture(self):
@@ -1562,8 +1597,8 @@ class ProductDashboard:
             self._maintenance_executor.submit(self._sync_events_from_backend)
             self._maintenance_executor.submit(self._sync_temperature_history)
 
-    def _queue_metadata_update(self) -> None:
-        """Append metadata for newly radiometrically decoded captures.
+    def _queue_metadata_update(self, result: dict) -> None:
+        """Record the accepted capture using its analysis and folder snapshot.
 
         This is intentionally separate from broad integrity repair and all
         retention deletion.  The single maintenance worker serializes CSV
@@ -1571,15 +1606,15 @@ class ProductDashboard:
         """
         self._maintenance_executor.submit(
             self._run_metadata_update,
-            self.cfg.paths.dataset_dir,
+            result,
         )
 
     @staticmethod
-    def _run_metadata_update(save_dir: str) -> None:
+    def _run_metadata_update(result: dict) -> None:
         try:
-            result = run_metadata(save_dir=save_dir, log_callback=None)
-            if result.new > 0:
-                _file_log.info("dashboard metadata: %d new records", result.new)
+            recorded = record_live_metadata(result, log_callback=None)
+            if recorded.new > 0:
+                _file_log.info("dashboard metadata: %d new records", recorded.new)
         except Exception as exc:
             _file_log.warning("dashboard metadata update error: %s", exc)
 
@@ -1602,39 +1637,36 @@ class ProductDashboard:
         self._manual_capture_running = True
         self.refresh_button.configure(text="촬영 중...", state="disabled")
         self._add_operating_log("캡처", "시작", "새로고침 버튼으로 즉시 촬영 요청")
-        self._analysis_executor.submit(self._run_capture_refresh_worker, capture)
+        generation = self._settings_generation
+        self._analysis_executor.submit(self._run_capture_refresh_worker, capture, generation)
 
-    def _run_capture_refresh_worker(self, capture: CaptureSession):
+    def _run_capture_refresh_worker(self, capture: CaptureSession, generation: int):
         try:
-            thermal_path, visual_path = capture.capture_both_once()
-            if not thermal_path:
-                raise RuntimeError("새 열화상 이미지를 촬영하지 못했습니다.")
-            if self.cfg.tools.mode == "both" and not visual_path:
-                raise RuntimeError("새 가시광 이미지를 촬영하지 못했습니다.")
-
-            thermal = Path(thermal_path)
-            visual = Path(visual_path) if visual_path else None
-            npy = pairs.ensure_npy(thermal)
-            pair = {"base": thermal.stem, "thermal": thermal, "visual": visual, "npy": npy}
-            result = self._process_pair_to_dict(pair)
-            self._post_to_ui(lambda: self._apply_capture_refresh_result(result))
+            result = capture_and_analyze(capture, self.cfg, self.state, self._alarm_state_lock)
+            self._post_to_ui(lambda: self._apply_capture_refresh_result(result, generation))
         except Exception as exc:
             message = str(exc)
-            self._post_to_ui(lambda msg=message: self._handle_capture_refresh_error(msg))
+            self._post_to_ui(
+                lambda msg=message: self._handle_capture_refresh_error(msg, generation)
+            )
 
-    def _apply_capture_refresh_result(self, result: dict):
+    def _apply_capture_refresh_result(self, result: dict, generation: int):
         try:
+            if generation != self._settings_generation:
+                return
             self._add_operating_log(
                 "캡처", "완료", f"{result['base']} 촬영 및 화면 갱신 완료"
             )
-            self._apply_analysis_result(result, self._analysis_generation)
+            self._apply_analysis_result(result, self._analysis_generation, scheduled=False)
         finally:
             self._finish_capture_refresh()
 
-    def _handle_capture_refresh_error(self, message: str):
+    def _handle_capture_refresh_error(self, message: str, generation: int):
         try:
+            if generation != self._settings_generation:
+                return
             self._add_operating_log("캡처", "실패", message)
-            self._handle_analysis_error(message, self._analysis_generation)
+            self._handle_analysis_error(message, self._analysis_generation, scheduled=False)
             messagebox.showerror("새로고침 실패", message, parent=self.root)
         finally:
             self._finish_capture_refresh()
@@ -1658,11 +1690,14 @@ class ProductDashboard:
 
     def _run_analysis_worker(self, generation: int):
         try:
-            pair = self._latest_pair()
-            if not pair:
+            capture = self.capture
+            warning_mode = bool(capture is not None and capture.warning_mode)
+            result = analyze_latest(
+                self.cfg, self.state, self._alarm_state_lock, warning_mode=warning_mode,
+            )
+            if result is None:
                 self._post_to_ui(lambda: self._finish_analysis(generation))
                 return
-            result = self._process_pair_to_dict(pair)
             self._post_to_ui(lambda: self._apply_analysis_result(result, generation))
         except Exception as exc:
             message = str(exc)
@@ -1670,241 +1705,127 @@ class ProductDashboard:
                 lambda msg=message: self._handle_analysis_error(msg, generation),
             )
 
-    def _handle_analysis_error(self, message: str, generation: int):
+    def _handle_analysis_error(
+        self, message: str, generation: int, *, scheduled: bool = True
+    ):
         """Worker 오류를 Tk 메인 스레드에서 로그와 화면에 반영한다."""
-        if self.lifecycle != "running":
-            self._finish_analysis(generation)
+        if self.lifecycle != "running" or generation < self._analysis_generation:
+            if scheduled:
+                self._finish_analysis(generation)
             return
         self.metrics.exception_count += 1
         self._add_operating_log("분석", "실패", message)
         self._append_event("Error", 0.0, f"분석 예외: {message}")
         self._update_metric_text()
-        self._finish_analysis(generation)
-
-    def _latest_pair(self):
-        """Return the newest thermal, visual and NPY paths for analysis."""
-        capture = self.capture
-        thermal_only_warning = bool(
-            capture is not None and capture.warning_mode
-        )
-        return latest_analysis_pair(
-            self.cfg.paths.dataset_dir,
-            visual_mode=(
-                self.cfg.tools.mode == "both"
-                and not thermal_only_warning
-            ),
-        )
-
-    def _visual_required_for_quality(self, visual_img) -> bool:
-        """Require visual frames except during the intentional thermal-only warning mode."""
-        if self.cfg.tools.mode != "both":
-            return False
-        if visual_img is not None:
-            return True
-        capture = self.capture
-        return not (capture is not None and capture.warning_mode)
-
-    def _process_pair_to_dict(self, pair: dict) -> dict:
-        base = pair["base"]
-        thermal = pair["thermal"]
-        visual = pair["visual"]
-        npy = pair["npy"]
-        captured_at = capture_time_from_file(base, thermal)
-        thermal_img = cv2.imread(str(thermal))
-        visual_img = None
-        if visual and visual.exists():
-            visual_img = cv2.imread(str(visual))
-        visual_required = self._visual_required_for_quality(visual_img)
-        image_quality_ok, image_quality_reason = assess_image_quality(
-            thermal_img, visual_img,
-            visual_mode=visual_required,
-        )
-
-        roi_cfg = load_roi_config()
-        roi_results = extract_all_rois_from_npy(str(npy), roi_cfg)
-
-        per_roi_statuses, worst, alarm = evaluate_rois_with_state(
-            roi_results,
-            baseline=roi_cfg.baseline_temp,
-            warning_delta=roi_cfg.warning_delta,
-            critical_delta=roi_cfg.critical_delta,
-            state=self.state,
-        )
-        # 알람 판정용 상태: 클러스터 게이트·히스테리시스를 반영한 API 결과.
-        # 텔레그램/경고 전이는 이 값을 쓴다(표시용 status와 분리).
-        alarm_status = worst["status"]
-        roi_result = worst["roi"]
-        overall_max_roi = max(roi_results, key=lambda rr: rr.max_temp)
-        overall_max_temp = float(overall_max_roi.max_temp)
-        # 화면 표시용 상태: raw 최대온도 기준(클러스터 무시). 작은 핫스팟도
-        # 온도가 높으면 위험/경고로 표시하되, 실제 알람은 alarm_status로 판단.
-        warning_temp = roi_cfg.baseline_temp + roi_cfg.warning_delta
-        critical_temp = roi_cfg.baseline_temp + roi_cfg.critical_delta
-        if overall_max_temp >= critical_temp:
-            status = Status.CRITICAL
-        elif overall_max_temp >= warning_temp:
-            status = Status.WARNING
-        else:
-            status = Status.NORMAL
-
-        apply_roi_state_updates(self.state, per_roi_statuses)
-
-        # 전역 최악 상태 갱신
-        self.state.status = status
-
-        merged_hotspots = merge_roi_hotspot_centroids(roi_results)
-
-        visual_display_img = visual_img
-        visual_projection_warning = None
-        if visual_img is not None and thermal_img is not None:
-            calibration_path = resolve_runtime_path(self.cfg.paths.homography_path)
-            visual_display_img, visual_projection_warning = create_visual_roi_overlay(
-                visual_img,
-                [result.roi_bounds for result in roi_results],
-                [result.roi_name or f"ROI-{index + 1}" for index, result in enumerate(roi_results)],
-                [item["status"] for item in per_roi_statuses],
-                calibration_path=str(calibration_path),
-                thermal_size=(thermal_img.shape[1], thermal_img.shape[0]),
-            )
-
-        overlay = create_overlay(
-            # This panel is explicitly the Thermal view. Passing the visual
-            # path would make create_overlay use RGB as its background when a
-            # Homography exists, duplicating the visible-image panel.
-            str(thermal), "", roi_result.roi_bounds,
-            roi_result.max_temp, roi_result.mean_temp, roi_result.hot_temp_95,
-            status.value, hotspot_centroids=merged_hotspots,
-            roi_bounds_list=_get_roi_bounds_list(roi_cfg),
-            roi_names=[r.roi_name for r in roi_results] if len(roi_results) > 1 else None,
-        )
-
-        overlay_path = None
-        if status != Status.NORMAL:
-            overlay_dir = Path(self.cfg.paths.overlay_dir)
-            overlay_dir.mkdir(parents=True, exist_ok=True)
-            candidate = overlay_dir / f"{base}_overlay.jpg"
-            if cv2.imwrite(str(candidate), overlay):
-                overlay_path = candidate
-
-        mean_difference = None
-        if thermal_img is not None and visual_img is not None:
-            thermal_small = cv2.resize(thermal_img, (160, 120))
-            visual_small = cv2.resize(visual_img, (160, 120))
-            mean_difference = float(cv2.absdiff(thermal_small, visual_small).mean())
-
-        return {
-            "base": base, "overlay": overlay, "thermal_img": thermal_img,
-            "visual_img": visual_display_img,
-            "visual_raw_img": visual_img,
-            "visual_projection_warning": visual_projection_warning,
-            "max_temp": roi_result.max_temp, "mean_temp": roi_result.mean_temp,
-            "min_temp": getattr(roi_result, 'min_temp', roi_result.max_temp),
-            "hot_temp_95": roi_result.hot_temp_95,
-            "over_temp_pixels": getattr(roi_result, 'over_temp_pixels', 0),
-            "max_hotspot_size": getattr(roi_result, 'max_hotspot_size', 0),
-            "hotspot_count": len(merged_hotspots),
-            "status": status, "alarm_status": alarm_status, "alarm": alarm,
-            "measurement_status": alarm_status,
-            "measurement_roi": roi_result,
-            "overall_max_temp": overall_max_temp,
-            "overall_max_roi_name": overall_max_roi.roi_name or "ROI-01",
-            "overall_max_roi": overall_max_roi,
-            "roi_bounds": roi_result.roi_bounds,
-            "roi_results": roi_results,
-            "roi_name": roi_result.roi_name,
-            "captured_at": captured_at,
-            "image_quality_ok": image_quality_ok,
-            "image_quality_reason": image_quality_reason,
-            "image_quality_mean_difference": mean_difference,
-            "thermal_path": thermal,
-            "visual_path": visual,
-            "npy_path": npy,
-            "overlay_path": overlay_path,
-            "hotspots": merged_hotspots,
-            "thermal_only_mode": (
-                self.cfg.tools.mode == "both"
-                and visual_img is None
-                and not visual_required
-            ),
-        }
-
-    def _apply_analysis_result(self, result: dict, generation: int):
-        if self.lifecycle != "running":
+        if scheduled:
             self._finish_analysis(generation)
-            return
-        if generation < self._analysis_generation:
+
+    def _commit_alarm_result(self, result: dict) -> None:
+        commit_alarm_result(result, state=self.state, state_lock=self._alarm_state_lock)
+
+    def _apply_analysis_result(
+        self, result: dict, generation: int, *, scheduled: bool = True
+    ):
+        if self.lifecycle != "running" or generation < self._analysis_generation:
+            if scheduled:
+                self._finish_analysis(generation)
             return
 
         status = result["status"]
-        alarm_status = result.get("alarm_status", status)
         previous = self.latest_status
-        captured_at = result.get("captured_at") or datetime.now()
-        quality_ok = bool(result.get("image_quality_ok", False))
-        if quality_ok:
-            if self._should_show_critical_popup(self.latest_alarm_status, alarm_status):
-                self._show_critical_popup(result, captured_at)
-            self.latest_alarm_status = alarm_status
-        capture_id = str(result.get("base", ""))
-        freshness_limit = max(
-            self.REFRESH_SECONDS * 2,
-            float(self.cfg.camera.capture_interval_sec) * 2,
-        ) + 5.0
-        capture_age = max(0.0, (datetime.now() - captured_at).total_seconds())
-        self._latest_pair_fresh = capture_age <= freshness_limit
-        is_new_capture = bool(capture_id) and capture_id != self._last_quality_capture_id
-        if is_new_capture:
-            self._last_quality_capture_id = capture_id
-            self._latest_pair_quality_ok = quality_ok
-            if quality_ok:
-                self._last_successful_capture_at = captured_at
-        self.state.status = status
-        if (
-            quality_ok
-            and status != Status.NORMAL
-            and captured_at != self._last_alert_capture
-        ):
-            self.metrics.anomaly_today += 1
-            local_event = self._append_event(
-                status.value,
-                result.get("overall_max_temp", result["max_temp"]),
-                "확인 필요",
-                result.get("overall_max_roi_name", "ROI-01"),
-                event_time=captured_at,
+        history = CaptureHistory(
+            last_alarm_capture_id=self._last_alarm_capture_id,
+            last_quality_capture_id=self._last_quality_capture_id,
+            latest_pair_quality_ok=self._latest_pair_quality_ok,
+            last_successful_capture_at=self._last_successful_capture_at,
+        )
+        try:
+            decision = accept_capture(
+                result, history,
+                monitoring=self.monitoring,
+                capture_started_at=self._capture_started_at,
+                refresh_seconds=self.REFRESH_SECONDS,
+                capture_interval_sec=self.cfg.camera.capture_interval_sec,
+                commit_alarm=self._commit_alarm_result,
             )
-            result["_local_event_id"] = local_event["id"]
+        except Exception as exc:
+            self._handle_analysis_error(str(exc), generation, scheduled=scheduled)
+            return
+        captured_at = decision.captured_at
+        capture_id = decision.capture_id
+        capture_age = decision.capture_age
+        quality_ok = decision.quality_ok
+        is_new_capture = decision.is_new_capture
+        new_alarm_capture = decision.new_alarm_capture
+        eligible = decision.eligible
+        self._latest_pair_fresh = decision.fresh
+        self._last_alarm_capture_id = decision.history.last_alarm_capture_id
+        if eligible and new_alarm_capture:
+            alarm_status = result["alarm_status"]
+            if self._should_show_critical_popup(self.latest_alarm_status, alarm_status):
+                try:
+                    self._show_critical_popup(result, captured_at)
+                except Exception:
+                    _file_log.exception("Critical popup could not be displayed")
+            self.latest_alarm_status = alarm_status
+        self._last_quality_capture_id = decision.history.last_quality_capture_id
+        self._latest_pair_quality_ok = decision.history.latest_pair_quality_ok
+        self._last_successful_capture_at = decision.history.last_successful_capture_at
+        alarm_results = ([result] + result.get("_additional_alarm_results", [])) if eligible and new_alarm_capture and result.get("alarm") else []
+        if eligible and new_alarm_capture and status != Status.NORMAL:
+            event_results = alarm_results or [result]
+            for event_result in event_results:
+                self.metrics.anomaly_today += 1
+                local_event = self._append_event(
+                    status.value,
+                    event_result["max_temp"] if event_result.get("alarm") else event_result.get("overall_max_temp", event_result["max_temp"]),
+                    "확인 필요",
+                    event_result.get("roi_name") if event_result.get("alarm") else event_result.get("overall_max_roi_name", "ROI-01"),
+                    event_time=captured_at,
+                )
+                destination = event_result.get("_backend_destination") or {}
+                source_url = destination.get("url")
+                if source_url:
+                    local_event["_backend_url"] = str(source_url).rstrip("/")
+                event_result["_local_event_id"] = local_event["id"]
             self._last_alert_capture = captured_at
-        elif status == Status.NORMAL and previous != Status.NORMAL:
+        elif eligible and status == Status.NORMAL and previous != Status.NORMAL:
             self._add_operating_log("분석", "성공", "정상 복귀")
 
-        # 새로 촬영된 이미지일 때만 백엔드 DB에 측정값을 기록한다.
-        if (
-            is_new_capture
-            and self._latest_pair_fresh
-            and quality_ok
-            and self.cfg.backend.enabled
-        ):
-            result["_backend_posted_event"] = threading.Event()
-            local_event_id = result.get("_local_event_id")
-            if local_event_id:
-                local_event = next(
-                    (e for e in self.events if e.get("id") == local_event_id),
-                    None,
-                )
-                if local_event is not None:
-                    local_event["backend_pending"] = True
-                    self._render_alert_cards()
-            threading.Thread(
-                target=self.telegram.post_measurement, args=(result,), daemon=True
-            ).start()
+        # 각 알람은 독립적인 DB 식별자를 갖고, 일반 측정은 대표 ROI 한 건만 기록한다.
+        if new_alarm_capture and eligible and self.cfg.backend.enabled:
+            for measurement in alarm_results or [result]:
+                measurement["_backend_posted_event"] = threading.Event()
+                measurement["_backend_link"] = {"alert_id": None}
+                local_event_id = measurement.get("_local_event_id")
+                if local_event_id:
+                    local_event = next(
+                        (e for e in self.events if e.get("id") == local_event_id), None
+                    )
+                    if local_event is not None:
+                        local_event["backend_pending"] = True
+                        try:
+                            self._render_alert_cards()
+                        except Exception:
+                            _file_log.exception("Alert cards could not be displayed")
+                try:
+                    threading.Thread(
+                        target=self.measurement_recorder.post_measurement,
+                        args=(measurement,),
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    _file_log.exception("Measurement recording could not be started")
+                    measurement["_backend_posted_event"].set()
+                    if local_event_id:
+                        self._on_measurement_link(local_event_id, None)
 
-        if is_new_capture and self._latest_pair_fresh:
-            self._queue_metadata_update()
+        if eligible:
+            for notification in alarm_results or [result]:
+                self.telegram.maybe_dispatch(notification, quality_ok, captured_at)
 
-        self.telegram.maybe_dispatch(
-            result,
-            quality_ok,
-            captured_at,
-        )
+        if eligible and new_alarm_capture:
+            self._queue_metadata_update(result)
 
         # 두 영상은 검증을 통과한 한 쌍일 때만 동시에 교체한다.
         # 갱신하면 캡처 저장 시차나 잘못된 파일 쌍 때문에 좌우 영상이
@@ -1942,13 +1863,22 @@ class ProductDashboard:
                 "분석", "실패",
                 f"{capture_id} · 촬영 후 {capture_age:.0f}초 경과",
             )
-        self.latest_status = status
-        self.last_update = datetime.now()
-        self.metrics.analysis_ok += 1
-        self._add_operating_log("분석", "성공",
-                                f"{result['base']} · {status.value} · Max {result['max_temp']:.1f}°C")
-        self._update_values_with_result(result)
-        self._finish_analysis(generation)
+        if quality_ok:
+            self.latest_status = status
+            self.last_update = datetime.now()
+            self.metrics.analysis_ok += 1
+            self._add_operating_log(
+                "분석", "성공",
+                f"{result['base']} · {status.value} · Max {result['max_temp']:.1f}°C",
+            )
+            self._update_values_with_result(result)
+        else:
+            reason = result.get("image_quality_reason", "영상 종류 확인 필요")
+            hold_text = f"갱신 보류 · {reason}"
+            self.visual_stamp.configure(text=hold_text)
+            self.thermal_stamp.configure(text=hold_text)
+        if scheduled:
+            self._finish_analysis(generation)
 
     @staticmethod
     def _should_show_critical_popup(previous: Status, current: Status) -> bool:
@@ -1967,9 +1897,13 @@ class ProductDashboard:
         except tk.TclError:
             self.critical_popup = None
 
-        current_temp = float(result.get("overall_max_temp", result.get("max_temp", 0.0)))
+        if result.get("alarm"):
+            current_temp = float(result.get("max_temp", 0.0))
+            roi_name = result.get("roi_name") or "ROI"
+        else:
+            current_temp = float(result.get("overall_max_temp", result.get("max_temp", 0.0)))
+            roi_name = result.get("overall_max_roi_name") or result.get("roi_name") or "ROI"
         critical_temp = float(self.cfg.roi.baseline_temp + self.cfg.roi.critical_delta)
-        roi_name = result.get("overall_max_roi_name") or result.get("roi_name") or "ROI"
 
         win = tk.Toplevel(self.root)
         self.critical_popup = win
@@ -2042,12 +1976,18 @@ class ProductDashboard:
         self.trend_delta_label.configure(text=f"정상 기준 대비 {delta:+.1f} °C")
         self.trend_roi_label.configure(text=f"최대 온도 ROI {overall_roi}")
         captured_at = result.get("captured_at") or self.last_update
+        point = (captured_at, float(overall_max))
+        if (not self._local_temperature_history
+                or self._local_temperature_history[-1][0] != captured_at):
+            self._local_temperature_history.append(point)
+        cutoff = datetime.now() - timedelta(days=self.TREND_HISTORY_DAYS)
+        self._local_temperature_history = [
+            item for item in self._local_temperature_history if item[0] >= cutoff
+        ]
         if captured_at != self._last_history_capture:
-            self.temperature_history.append((captured_at, float(overall_max)))
-            cutoff = datetime.now() - timedelta(days=self.TREND_HISTORY_DAYS)
+            self.temperature_history.append(point)
             self.temperature_history = [
-                point for point in self.temperature_history
-                if point[0] >= cutoff
+                item for item in self.temperature_history if item[0] >= cutoff
             ]
             self._last_history_capture = captured_at
         self._draw_status_gauge()
@@ -2138,8 +2078,14 @@ class ProductDashboard:
 
     def _append_event(self, state, temp, action, roi_name="ROI-01", event_time=None):
         now = event_time or datetime.now()
+        event_id = now.strftime("%Y%m%d%H%M%S_%f")
+        existing_ids = {item.get("id") for item in self.events}
+        suffix = 1
+        while event_id in existing_ids:
+            event_id = f"{now.strftime('%Y%m%d%H%M%S_%f')}_{suffix}"
+            suffix += 1
         event = {
-            "id": now.strftime("%Y%m%d%H%M%S_%f"),
+            "id": event_id,
             "time": now.strftime("%Y-%m-%d %H:%M:%S"),
             "asset": roi_name,
             "state": state,
@@ -2148,7 +2094,10 @@ class ProductDashboard:
             "acknowledged_at": None,
         }
         self.events.insert(0, event)
-        self._render_alert_cards()
+        try:
+            self._render_alert_cards()
+        except Exception:
+            _file_log.exception("Alert cards could not be displayed")
         return event
 
     def _link_backend_alert(self, local_event_id: str, alert_id) -> None:
@@ -2168,6 +2117,7 @@ class ProductDashboard:
             candidate
             for candidate in self.events
             if candidate is not event and candidate.get("backend_id") == backend_id
+            and candidate.get("_backend_url") == event.get("_backend_url")
         ]
         for duplicate in duplicates:
             if duplicate.get("action") == "확인 완료":
@@ -2177,6 +2127,7 @@ class ProductDashboard:
                 )
             elif duplicate.get("ack_pending"):
                 event["ack_pending"] = True
+                self._backend_ack_aliases[duplicate["id"]] = event["id"]
             self.events.remove(duplicate)
         self._render_alert_cards()
 
@@ -2317,60 +2268,67 @@ class ProductDashboard:
         self._refresh_operating_log_ui()
 
     def _add_operating_log(self, category: str, result: str, detail: str):
+        cfg = deepcopy(self.cfg)
         row = (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), category, result, detail)
         self.operating_logs.insert(0, row)
         del self.operating_logs[1000:]
         _file_log.info("[%s] %s | %s", category, result, detail)
+        def refresh_log_ui():
+            try:
+                self._refresh_operating_log_ui(row)
+            except Exception as exc:
+                _file_log.warning("operation log display failed: %s", exc)
+
         if threading.current_thread() is threading.main_thread():
-            self._refresh_operating_log_ui(row)
+            refresh_log_ui()
         else:
-            self._post_to_ui(
-                lambda current=row: self._refresh_operating_log_ui(current)
-            )
-        if self.cfg.backend.enabled:
-            payload = {
-                "category": category,
-                "action": category,
-                "result": result,
-                "detail": {"message": detail},
-            }
+            try:
+                self._post_to_ui(refresh_log_ui)
+            except Exception as exc:
+                _file_log.warning("operation log display failed: %s", exc)
+        if cfg.backend.enabled:
+            def persist_log():
+                persist_operation_log(cfg, category, result, detail)
 
-            def persist_operation_log():
-                try:
-                    requests.post(
-                        f"{self.cfg.backend.url}/api/operation-logs",
-                        json=payload,
-                        timeout=bounded_backend_timeout(self.cfg.backend.timeout_sec),
-                    )
-                except requests.RequestException:
-                    _file_log.debug("operation_logs API unavailable", exc_info=True)
+            threading.Thread(target=persist_log, daemon=True).start()
 
-            threading.Thread(target=persist_operation_log, daemon=True).start()
+    def _reset_backend_history_scope(self):
+        """Keep local readings while discarding another server's displayed history."""
+        source = _backend_scope(self.cfg)
+        if source == self._history_backend_scope:
+            return
+        self._history_backend_scope = source
+        self.temperature_history = list(self._local_temperature_history)
+        self._last_history_capture = (
+            self.temperature_history[-1][0] if self.temperature_history else None
+        )
+        self.events = [event for event in self.events if not event.get("_backend_only")]
+        self._render_alert_cards()
 
     def _sync_temperature_history(self):
         """Load the selected period and join it to live in-memory readings."""
         if not self.cfg.backend.enabled:
             return
         try:
-            resp = requests.get(
-                f"{self.cfg.backend.url}/api/temperature-trend",
-                params={
-                    "hours": self.trend_history_hours,
-                    "limit": self.TREND_API_LIMIT,
-                },
-                timeout=bounded_backend_timeout(self.cfg.backend.timeout_sec),
+            cfg = deepcopy(self.cfg)
+            source = _backend_scope(cfg)
+            generation = self._settings_generation
+            points = fetch_temperature_history(
+                cfg, hours=self.trend_history_hours, limit=self.TREND_API_LIMIT,
             )
-            if resp.status_code != 200:
+            if points is None:
                 return
-            points = resp.json().get("points", [])
-            if not isinstance(points, list):
-                return
-            if threading.current_thread() is threading.main_thread():
+            def apply_points():
+                if (self.lifecycle != "running" or generation != self._settings_generation
+                        or source != _backend_scope(self.cfg)):
+                    return
+                self._reset_backend_history_scope()
                 self._merge_temperature_history(points)
+
+            if threading.current_thread() is threading.main_thread():
+                apply_points()
             else:
-                self._post_to_ui(
-                    lambda rows=points: self._merge_temperature_history(rows),
-                )
+                self._post_to_ui(apply_points)
         except Exception as exc:
             _file_log.warning("backend temperature trend sync failed: %s", exc)
 
@@ -2406,28 +2364,27 @@ class ProductDashboard:
         if not self.cfg.backend.enabled:
             return
         try:
-            resp = requests.get(
-                f"{self.cfg.backend.url}/api/alerts",
-                params={
-                    "limit": 5000,
-                    "hours": self.alert_history_hours,
-                },
-                timeout=bounded_backend_timeout(self.cfg.backend.timeout_sec),
-            )
-            if resp.status_code != 200:
+            cfg = deepcopy(self.cfg)
+            source = _backend_scope(cfg)
+            generation = self._settings_generation
+            alerts = fetch_alert_history(cfg, hours=self.alert_history_hours)
+            if alerts is None:
                 return
-            data = resp.json()
-            alerts = data.get("alerts", [])
-            if not isinstance(alerts, list):
-                return
+            def apply_alerts():
+                if (self.lifecycle != "running" or generation != self._settings_generation
+                        or source != _backend_scope(self.cfg)):
+                    return
+                self._reset_backend_history_scope()
+                self._merge_backend_alerts(alerts, source)
+
             if threading.current_thread() is threading.main_thread():
-                self._merge_backend_alerts(alerts)
+                apply_alerts()
             else:
-                self._post_to_ui(lambda rows=alerts: self._merge_backend_alerts(rows))
+                self._post_to_ui(apply_alerts)
         except Exception as exc:
             _file_log.warning("backend alert sync failed: %s", exc)
 
-    def _merge_backend_alerts(self, alerts: list[dict]) -> None:
+    def _merge_backend_alerts(self, alerts: list[dict], source_url: str) -> None:
         for alert in alerts:
             alert_id = str(alert.get("alert_id", ""))
             if not alert_id:
@@ -2439,7 +2396,8 @@ class ProductDashboard:
                 else "확인 필요"
             )
             event = next(
-                (e for e in self.events if e.get("backend_id") == alert_id),
+                (e for e in self.events if e.get("backend_id") == alert_id
+                 and e.get("_backend_url") == source_url),
                 None,
             )
             ack_pending = bool(
@@ -2449,6 +2407,7 @@ class ProductDashboard:
             )
             fields = {
                 "backend_id": alert_id,
+                "_backend_url": source_url,
                 "time": alert.get("occurred_at", "")[:19].replace("T", " "),
                 "asset": alert.get("roi_name", "ROI"),
                 "state": alert.get("severity", "normal").capitalize(),
@@ -2458,7 +2417,10 @@ class ProductDashboard:
                 "acknowledged_at": alert.get("acknowledged_at"),
             }
             if event is None:
-                self.events.insert(0, {"id": f"be_{alert_id}", **fields})
+                source_hash = hashlib.sha256(source_url.encode("utf-8")).hexdigest()
+                self.events.insert(0, {
+                    "id": f"be_{source_hash}_{alert_id}", "_backend_only": True, **fields,
+                })
             else:
                 event.update(fields)
         self.events.sort(key=lambda event: event.get("time", ""), reverse=True)
@@ -2471,31 +2433,14 @@ class ProductDashboard:
         if not backend_id or not self.cfg.backend.enabled:
             return
         event_id = event["id"]
+        cfg = deepcopy(self.cfg)
+        if event.get("_backend_url", _backend_scope(cfg)) != _backend_scope(cfg):
+            return
 
         def work():
-            success = False
-            detail = ""
-            acknowledged_at = None
-            try:
-                resp = requests.patch(
-                    f"{self.cfg.backend.url}/api/alerts/{backend_id}",
-                    json={"event_status": "acknowledged"},
-                    timeout=bounded_backend_timeout(self.cfg.backend.timeout_sec),
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    success = (
-                        data.get("status") == "updated"
-                        and data.get("event_status") == "acknowledged"
-                    )
-                    if success:
-                        acknowledged_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    else:
-                        detail = str(data.get("error") or data)
-                else:
-                    detail = f"HTTP {resp.status_code}"
-            except Exception as exc:
-                detail = str(exc)
+            success, acknowledged_at, detail = acknowledge_backend_alert(
+                cfg, backend_id,
+            )
             self._post_to_ui(
                 lambda: self._finish_backend_ack(
                     event_id,
@@ -2513,6 +2458,8 @@ class ProductDashboard:
         acknowledged_at,
         detail: str,
     ) -> None:
+        while event_id in self._backend_ack_aliases:
+            event_id = self._backend_ack_aliases.pop(event_id)
         event = next((e for e in self.events if e.get("id") == event_id), None)
         if event is None:
             return
@@ -2551,6 +2498,9 @@ class ProductDashboard:
 
     def apply_saved_settings_immediately(self):
         """Apply saved thresholds and runtime settings without waiting for the timer."""
+        self._settings_generation += 1
+        self._analysis_generation += 1
+        self._reset_backend_history_scope()
         self._draw_status_gauge()
         self._draw_temperature_trend()
         self._schedule_refresh(self.REFRESH_SECONDS * 1000)
@@ -2561,6 +2511,7 @@ class ProductDashboard:
         if self.lifecycle != "running":
             return
         self.lifecycle = "closing"
+        self.telegram.close()
         self._add_operating_log("프로그램", "시작", "running → closing")
         self._set_system_state("종료 중", COLORS["orange"])
         if self.timer_id:
@@ -2619,47 +2570,142 @@ class ProductDashboard:
 
 class SettingsDialog:
     def __init__(self, dashboard: ProductDashboard):
-        self.d = dashboard; self.win = tk.Toplevel(dashboard.root)
-        self.win.title("환경설정"); self.win.geometry("720x620"); self.win.transient(dashboard.root); self.win.grab_set()
+        self.d = dashboard
+        self.win = tk.Toplevel(dashboard.root)
+        self.win.title("환경설정")
+        width = max(1, min(720, self.win.winfo_screenwidth() - 40))
+        height = max(1, min(620, self.win.winfo_screenheight() - 80))
+        self.win.geometry(f"{width}x{height}")
+        self.win.transient(dashboard.root)
+        self.win.grab_set()
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self._roi_editor_running = False
         self._calibration_running = False
         self._tool_running: Optional[str] = None
         self._tool_window_titles: tuple[str, ...] = ()
         self._tool_guard_window: Optional[tk.Toplevel] = None
-        notebook = ttk.Notebook(self.win); notebook.pack(fill="both", expand=True, padx=14, pady=14)
-        general = ttk.Frame(notebook, padding=16)
-        roi = ttk.Frame(notebook, padding=16)
-        advanced = ttk.Frame(notebook, padding=16)
-        notifications = ttk.Frame(notebook, padding=16)
-        notebook.add(general, text="일반")
-        notebook.add(roi, text="감시 영역")
-        notebook.add(advanced, text="고급 설정")
-        notebook.add(notifications, text="알림 전송 설정")
+        buttons = ttk.Frame(self.win)
+        buttons.pack(side="bottom", fill="x", padx=14, pady=(0, 14))
+        ttk.Button(buttons, text="취소", command=self.close).pack(side="right", padx=4)
+        ttk.Button(buttons, text="저장", style="Action.TButton", command=self.save).pack(side="right", padx=4)
+
+        viewport = ttk.Frame(self.win)
+        viewport.pack(fill="both", expand=True, padx=14, pady=(14, 8))
+        scrollbar = ttk.Scrollbar(viewport, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        self._settings_canvas = tk.Canvas(viewport, highlightthickness=0, yscrollcommand=scrollbar.set)
+        self._settings_canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.configure(command=self._settings_canvas.yview)
+        content = ttk.Frame(self._settings_canvas)
+        self._settings_content = content
+        self._settings_window = self._settings_canvas.create_window((0, 0), window=content, anchor="nw")
+        content.columnconfigure(0, weight=1, uniform="settings")
+        content.columnconfigure(1, weight=1, uniform="settings")
+        content.bind("<Configure>", self._update_settings_scrollregion)
+        self._settings_canvas.bind("<Configure>", self._resize_settings_content)
+        self.win.bind("<MouseWheel>", self._scroll_settings, add="+")
+        self.win.bind("<Button-4>", self._scroll_settings, add="+")
+        self.win.bind("<Button-5>", self._scroll_settings, add="+")
+        self.win.bind("<Prior>", lambda _event: self._scroll_settings_page(-1), add="+")
+        self.win.bind("<Next>", lambda _event: self._scroll_settings_page(1), add="+")
+        self.win.bind("<FocusIn>", self._reveal_settings_focus, add="+")
+
+        general = ttk.LabelFrame(content, text="기본 설정 (저장 시 적용)", padding=12)
+        self._roi_settings = ttk.LabelFrame(content, text="감시 영역 · 위치 보정 (개별 저장)", padding=12)
+        self._temperature_settings = ttk.LabelFrame(content, text="온도 기준 (저장 시 적용)", padding=12)
+        self._notification_settings = ttk.LabelFrame(content, text="Telegram 알림 (즉시 적용)", padding=12)
+        general.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self._settings_wide = None
         self.ip = tk.StringVar(value=self.d.cfg.camera.ip)
-        self.dataset_dir = tk.StringVar(value=self.d.cfg.paths.dataset_dir)
+        self.dataset_dir = tk.StringVar(
+            value=str(resolve_runtime_path(self.d.cfg.paths.dataset_dir))
+        )
         self.baseline = tk.StringVar(value=str(self.d.cfg.roi.baseline_temp))
         self.warning = tk.StringVar(value=str(self.d.cfg.roi.warning_delta))
         self.critical = tk.StringVar(value=str(self.d.cfg.roi.critical_delta))
         self._field(general, "카메라 주소", self.ip, 0)
         self._path_field(general, "데이터 저장 폴더", self.dataset_dir, 1)
-        ttk.Label(general, text="촬영 이미지, 온도 배열과 오버레이가 선택한 폴더에 저장됩니다.").grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=12)
-        ttk.Label(roi, text="가시광 이미지에서 감시할 설비 영역을 지정합니다.", font=("맑은 고딕", 11, "bold")).pack(anchor="w", pady=8)
-        self.roi_button = ttk.Button(roi, text="가시광 이미지에서 ROI 설정", command=self.open_roi_editor)
-        self.roi_button.pack(anchor="w", pady=8)
-        ttk.Separator(roi, orient="horizontal").pack(fill="x", pady=14)
-        ttk.Label(roi, text="Thermal-RGB 위치 보정", font=("맑은 고딕", 11, "bold")).pack(anchor="w", pady=(0,4))
-        ttk.Label(roi, text="카메라 설치 위치가 바뀐 경우 두 영상의 대응점을 다시 지정합니다.").pack(anchor="w", pady=(0,8))
-        self.calibration_button = ttk.Button(roi, text="캘리브레이션 실행", command=self.open_calibration)
-        self.calibration_button.pack(anchor="w", pady=4)
-        self._field(advanced, "정상 기준 온도(°C)", self.baseline, 0)
-        self._field(advanced, "경고 상승폭(°C)", self.warning, 1)
-        self._field(advanced, "위험 상승폭(°C)", self.critical, 2)
-        self._build_notification_settings(notifications)
-        buttons = ttk.Frame(self.win); buttons.pack(fill="x", padx=14, pady=(0,14))
-        ttk.Button(buttons, text="취소", command=self.close).pack(side="right", padx=4)
-        ttk.Button(buttons, text="저장", style="Action.TButton", command=self.save).pack(side="right", padx=4)
+        if not factory_mode_enabled():
+            self.backend_enabled = tk.BooleanVar(value=self.d.cfg.backend.enabled)
+            ttk.Checkbutton(
+                general,
+                text="DB 사용",
+                variable=self.backend_enabled,
+            ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        self.roi_button = ttk.Button(
+            self._roi_settings, text="가시광 이미지에서 ROI 설정", command=self.open_roi_editor,
+        )
+        self.roi_button.pack(fill="x", pady=(0, 6))
+        self.calibration_button = ttk.Button(
+            self._roi_settings, text="Thermal-RGB 위치 보정", command=self.open_calibration,
+        )
+        self.calibration_button.pack(fill="x")
+        self._field(self._temperature_settings, "정상 기준 온도(°C)", self.baseline, 0, width=8)
+        self._field(self._temperature_settings, "경고 상승폭(°C)", self.warning, 1, width=8)
+        self._field(self._temperature_settings, "위험 상승폭(°C)", self.critical, 2, width=8)
+        self._build_notification_settings(self._notification_settings)
+
+    def _update_settings_scrollregion(self, _event=None):
+        self._settings_canvas.configure(scrollregion=self._settings_canvas.bbox("all"))
+
+    def _resize_settings_content(self, event):
+        self._settings_canvas.itemconfigure(self._settings_window, width=event.width)
+        required_width = (
+            self._roi_settings.winfo_reqwidth()
+            + self._temperature_settings.winfo_reqwidth()
+            + 10
+        )
+        wide = event.width >= required_width
+        if wide == self._settings_wide:
+            return
+        self._settings_wide = wide
+        if wide:
+            self._roi_settings.grid(row=1, column=0, columnspan=1, sticky="nsew", padx=(0, 5), pady=(0, 10))
+            self._temperature_settings.grid(row=1, column=1, columnspan=1, sticky="nsew", padx=(5, 0), pady=(0, 10))
+            self._notification_settings.grid(row=2, column=0, columnspan=2, sticky="ew")
+        else:
+            self._roi_settings.grid(row=1, column=0, columnspan=2, sticky="ew", padx=0, pady=(0, 10))
+            self._temperature_settings.grid(row=2, column=0, columnspan=2, sticky="ew", padx=0, pady=(0, 10))
+            self._notification_settings.grid(row=3, column=0, columnspan=2, sticky="ew")
+
+    def _scroll_settings(self, event):
+        if getattr(event, "num", None) in (4, 5):
+            amount = -1 if event.num == 4 else 1
+        else:
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return None
+            amount = -max(1, abs(delta) // 120) if delta > 0 else max(1, abs(delta) // 120)
+        self._settings_canvas.yview_scroll(amount, "units")
+        return "break"
+
+    def _scroll_settings_page(self, amount):
+        self._settings_canvas.yview_scroll(amount, "pages")
+        return "break"
+
+    def _reveal_settings_focus(self, event):
+        widget = event.widget
+        ancestor = widget
+        while ancestor is not None and ancestor is not self._settings_content:
+            ancestor = getattr(ancestor, "master", None)
+        if ancestor is None:
+            return
+        self.win.after_idle(lambda: self._reveal_settings_widget(widget))
+
+    def _reveal_settings_widget(self, widget):
+        try:
+            top = widget.winfo_rooty() - self._settings_content.winfo_rooty()
+            bottom = top + widget.winfo_height()
+            visible_top = self._settings_canvas.canvasy(0)
+            visible_bottom = visible_top + self._settings_canvas.winfo_height()
+            content_height = max(1, self._settings_content.winfo_height())
+            if top < visible_top:
+                self._settings_canvas.yview_moveto(max(0, top / content_height))
+            elif bottom > visible_bottom:
+                target = (bottom - self._settings_canvas.winfo_height()) / content_height
+                self._settings_canvas.yview_moveto(max(0, target))
+        except tk.TclError:
+            pass
 
     def _build_notification_settings(self, parent):
         from ..analysis import notifier
@@ -2670,27 +2716,14 @@ class SettingsDialog:
         self.telegram_token = tk.StringVar(value=settings["bot_token"])
         self.telegram_chat_id = tk.StringVar(value=settings["chat_id"])
 
-        ttk.Label(
-            parent,
-            text="Telegram 알림",
-            font=("맑은 고딕", 13, "bold"),
-        ).pack(anchor="w", pady=(0, 5))
-        ttk.Label(
-            parent,
-            text="위험(Critical) 알람 발생 시 등록된 Telegram 채팅으로 알림을 전송합니다.",
-            foreground="#59636d",
-        ).pack(anchor="w", pady=(0, 14))
-
-        state_box = ttk.LabelFrame(parent, text="연결 상태", padding=16)
-        state_box.pack(fill="x")
         self.telegram_status_label = ttk.Label(
-            state_box,
+            parent,
             font=("맑은 고딕", 11, "bold"),
         )
         self.telegram_status_label.pack(anchor="w")
 
-        controls = ttk.Frame(state_box)
-        controls.pack(fill="x", pady=(14, 0))
+        controls = ttk.Frame(parent)
+        controls.pack(fill="x", pady=(8, 0))
         self.telegram_login_button = ttk.Button(
             controls,
             text="로그인",
@@ -2715,13 +2748,6 @@ class SettingsDialog:
             font=("맑은 고딕", 10, "bold"),
         )
         self.telegram_toggle_button.pack(side="right")
-        ttk.Label(
-            parent,
-            text="로그인을 누르면 별도 창에서 Bot Token과 Chat ID를 입력할 수 있습니다.\n"
-                 "로그인 정보는 이 PC의 보호된 dashboard 환경 파일에만 저장되며 Git에는 업로드되지 않습니다.",
-            foreground="#59636d",
-            justify="left",
-        ).pack(anchor="w", pady=(12, 0))
         self._refresh_telegram_controls()
 
     def _open_telegram_login_window(self):
@@ -3050,9 +3076,9 @@ class SettingsDialog:
         )
 
     @staticmethod
-    def _field(parent, label, variable, row):
+    def _field(parent, label, variable, row, *, width=34):
         ttk.Label(parent, text=label).grid(row=row,column=0,sticky="w",pady=8,padx=(0,12))
-        ttk.Entry(parent, textvariable=variable, width=34).grid(row=row,column=1,sticky="ew",pady=8)
+        ttk.Entry(parent, textvariable=variable, width=width).grid(row=row,column=1,sticky="ew",pady=8)
         parent.columnconfigure(1, weight=1)
 
     def _path_field(self, parent, label, variable, row):
@@ -3064,7 +3090,12 @@ class SettingsDialog:
 
     def _browse_dataset_dir(self):
         current = os.path.expandvars(os.path.expanduser(self.dataset_dir.get().strip()))
-        initial = current if current and os.path.isdir(current) else os.getcwd()
+        resolved_current = resolve_runtime_path(current) if current else None
+        initial = (
+            str(resolved_current)
+            if resolved_current is not None and resolved_current.is_dir()
+            else str(resolve_runtime_path(self.d.cfg.paths.dataset_dir).parent)
+        )
         selected = filedialog.askdirectory(
             parent=self.win,
             title="데이터 저장 폴더 선택",
@@ -3081,7 +3112,7 @@ class SettingsDialog:
     def open_roi_editor(self):
         if not self._require_factory_capture_quiescent("ROI를 변경"):
             return
-        dataset = Path(self.d.cfg.paths.dataset_dir)
+        dataset = resolve_runtime_path(self.d.cfg.paths.dataset_dir)
         if not dataset.exists():
             messagebox.showwarning("ROI 설정", "데이터셋 폴더가 없습니다.", parent=self.win); return
         pair = self._latest_complete_image_pair(dataset)
@@ -3107,45 +3138,21 @@ class SettingsDialog:
         self.d._add_operating_log("설정", "시작", str(visual))
         try:
             from .tk_image_dialogs import show_roi_dialog
-            from .roi_api_client import sync_rois
-
-            def save_rois_to_db(entries):
-                if not self.d.cfg.backend.enabled:
-                    raise RuntimeError(
-                        "Backend API 연동이 비활성화되어 있습니다. "
-                        "환경설정의 Backend 설정을 확인하세요."
-                    )
-                result, roi_id_map = sync_rois(
-                    self.d.cfg.backend.url,
-                    self.d.cfg.identity.camera_id,
-                    self.d.cfg.camera.ip,
-                    entries,
-                    timeout=bounded_backend_timeout(self.d.cfg.backend.timeout_sec),
-                    database_camera_id=self.d.cfg.identity.db_camera_id,
-                )
-                self.d.cfg.identity.db_camera_id = result.camera_id
-                # 저장된 ROI ID를 config에 반영
-                for entry in entries:
-                    name = entry.name
-                    if name in roi_id_map:
-                        entry.db_roi_id = roi_id_map[name]
-                threshold_result = self._sync_thresholds_to_backend(entries)
-                self.d._add_operating_log(
-                    "DB",
-                    "성공",
-                    f"camera_id={result.camera_id}, "
-                    f"신규 버전 {result.created}개, 변경 없음 {result.unchanged}개 · "
-                    f"threshold 생성 {threshold_result.created}개, "
-                    f"갱신 {threshold_result.updated}개",
-                )
 
             saved = show_roi_dialog(
                 self.win,
                 str(thermal),
                 str(visual),
-                save_handler=save_rois_to_db,
+                expected_config=self.d.cfg,
             )
-            self.d.cfg = load_config(force_reload=True)
+            if saved:
+                candidate = load_config(
+                    force_reload=True, strict=factory_mode_enabled(),
+                    reject_invalid=True, require_existing=True,
+                )
+                validate_config(candidate, collection_mode=True)
+                self.d.cfg = candidate
+                self.d.apply_saved_settings_immediately()
             result_text = "성공"
             self.d._add_operating_log(
                 "설정", result_text,
@@ -3158,7 +3165,7 @@ class SettingsDialog:
             self._end_tool()
 
     def open_calibration(self):
-        dataset = Path(self.d.cfg.paths.dataset_dir)
+        dataset = resolve_runtime_path(self.d.cfg.paths.dataset_dir)
         pair = self._latest_complete_image_pair(dataset) if dataset.exists() else None
         if pair is None:
             messagebox.showwarning(
@@ -3179,28 +3186,12 @@ class SettingsDialog:
             calibration_window_title = CALIBRATION_WINDOW_TITLE
             self._tool_window_titles = (CALIBRATION_WINDOW_TITLE,)
             self._show_tool_guard()
-            def save_calibration_to_db(calibration_data):
-                if not self.d.cfg.backend.enabled:
-                    return
-                camera_id = self.d.cfg.identity.db_camera_id
-                if camera_id is None:
-                    raise RuntimeError("캘리브레이션을 저장할 DB camera_id가 없습니다.")
-                response = requests.post(
-                    f"{self.d.cfg.backend.url}/api/calibrations",
-                    json={"camera_id": camera_id, **calibration_data},
-                    timeout=bounded_backend_timeout(self.d.cfg.backend.timeout_sec),
-                )
-                response.raise_for_status()
-                body = response.json()
-                if body.get("status") != "created":
-                    raise RuntimeError(body.get("error", "캘리브레이션 DB 저장 실패"))
-
             saved = bool(run_calibration(
                 str(thermal),
                 str(visual),
                 event_pump=self._pump_tool_events,
                 display_bounds=self._tool_display_bounds(),
-                result_callback=save_calibration_to_db,
+                expected_config=self.d.cfg,
             ))
             if saved:
                 calibration_path = resolve_runtime_path(self.d.cfg.paths.homography_path)
@@ -3233,7 +3224,7 @@ class SettingsDialog:
             self.win.after_idle(self.open_roi_editor)
 
     def _require_factory_capture_quiescent(self, action: str) -> bool:
-        """Require stopped HTTP/GigE owners before remote policy mutation."""
+        """Require stopped HTTP/GigE owners before factory settings change."""
 
         active = factory_mode_enabled() and (
             getattr(self.d, "monitoring", False)
@@ -3244,9 +3235,7 @@ class SettingsDialog:
         )
         if not active:
             return True
-        # Asset/ROI/threshold writes and local atomic replacement span process
-        # boundaries and cannot be one transaction.  Quiescence prevents live
-        # analysis from observing a partially changed remote policy.
+        # Prevent factory capture from observing a changing local configuration.
         messagebox.showerror(
             "촬영 정지 필요",
             f"현장에서 {action} 전에 촬영을 정지하고 이전 CaptureSession과 "
@@ -3266,137 +3255,25 @@ class SettingsDialog:
                 messagebox.showerror("입력 오류", "데이터 저장 폴더를 선택하세요.", parent=self.win)
                 return
 
-            raw_dataset_path = Path(
-                os.path.expandvars(os.path.expanduser(dataset_value))
+            factory_mode = factory_mode_enabled()
+            requested_backend = self.d.cfg.backend.enabled
+            if not factory_mode:
+                requested_backend = bool(self.backend_enabled.get())
+            plan = build_settings_plan(
+                self.d.cfg,
+                camera_ip=camera_ip,
+                dataset_value=dataset_value,
+                baseline=self.baseline.get(),
+                warning_delta=self.warning.get(),
+                critical_delta=self.critical.get(),
+                requested_backend=requested_backend,
+                factory_mode=factory_mode,
             )
-            if not raw_dataset_path.is_absolute():
-                raw_dataset_path = PROJECT_ROOT / raw_dataset_path
-            dataset_path = str(raw_dataset_path.resolve(strict=False))
-            overlay_path = str(Path(dataset_path) / "overlay")
-
-            # Validate a complete candidate before creating folders or writing
-            # anything to the backend.  Invalid threshold ordering or a mount
-            # root selection must be rejected without side effects.
-            candidate = deepcopy(self.d.cfg)
-            candidate.camera.ip = camera_ip
-            candidate.paths.dataset_dir = dataset_path
-            candidate.paths.overlay_dir = overlay_path
-            candidate.roi.baseline_temp = float(self.baseline.get())
-            candidate.roi.warning_delta = float(self.warning.get())
-            candidate.roi.critical_delta = float(self.critical.get())
-            # A generated factory config deliberately starts with Backend
-            # persistence disabled and no DB identity.  Commissioning is an
-            # explicit operator decision in this dialog: first validate the
-            # locally safe candidate with persistence disabled, then register
-            # the hierarchy, and only persist enabled=True after the API
-            # returns an authoritative camera ID.
-            bootstrap_backend = bool(
-                factory_mode_enabled()
-                and
-                not candidate.backend.enabled
-                and candidate.identity.db_camera_id is None
-            )
-            if bootstrap_backend and not messagebox.askyesno(
-                "현장 Backend 등록",
-                "이 설비는 아직 Backend에 등록되지 않았습니다.\n\n"
-                "계속하면 factory·line·robot·camera 정보를 Backend에 등록하고 "
-                "측정값 DB 저장을 활성화합니다. 승인된 현장 정보와 연결 상태를 "
-                "확인한 뒤 계속하시겠습니까?",
-                parent=self.win,
-            ):
-                return
-
-            # ``validate_config`` correctly rejects enabled=True without a
-            # DB camera ID.  Keep it false through local validation and turn
-            # it on only after successful registration below.
-            if bootstrap_backend:
-                candidate.backend.enabled = False
-            validate_config(candidate, collection_mode=True)
-
-            current_dataset_path = Path(
-                os.path.expandvars(os.path.expanduser(self.d.cfg.paths.dataset_dir))
-            )
-            if not current_dataset_path.is_absolute():
-                current_dataset_path = PROJECT_ROOT / current_dataset_path
-            capture_runtime_changed = (
-                camera_ip != self.d.cfg.camera.ip
-                or dataset_path != str(current_dataset_path.resolve(strict=False))
-            )
-
-            registration = None
-            if candidate.backend.enabled or bootstrap_backend:
-                from .asset_api_client import register_asset_hierarchy
-
-                identity = candidate.identity
-                # DB 스키마의 factory → line → robot → camera 외래키 연결은
-                # 측정·알림 저장에 필요하다. 사용자가 입력하거나 화면에서 보는
-                # 항목은 제거하고, 기존 값 또는 내부 기본값으로만 유지한다.
-                # This fallback is a persistent database identity from older
-                # installations, not a user-facing product label. Changing it
-                # during a rebrand could create a duplicate factory hierarchy.
-                factory_name = identity.factory_name.strip() or "ThermoGuard"
-                line_name = identity.line_name.strip() or "기본 라인"
-                robot_name = identity.robot_name.strip() or identity.robot_id
-                registration = register_asset_hierarchy(
-                    base_url=candidate.backend.url,
-                    timeout=bounded_backend_timeout(candidate.backend.timeout_sec),
-                    factory_name=factory_name,
-                    line_name=line_name,
-                    robot_code=identity.robot_id,
-                    robot_name=robot_name,
-                    camera_code=identity.camera_id,
-                    camera_ip=camera_ip,
-                    capture_mode=candidate.tools.mode,
-                    normal_interval_sec=candidate.camera.capture_interval_sec,
-                    warning_interval_sec=candidate.camera.warning_interval_sec,
-                    factory_id=identity.factory_id,
-                    line_id=identity.line_id,
-                    robot_id=identity.db_robot_id,
-                    camera_id=identity.db_camera_id,
-                )
-
-                identity.factory_id = registration.factory_id
-                identity.line_id = registration.line_id
-                identity.db_robot_id = registration.robot_id
-                identity.db_camera_id = registration.camera_id
-                if bootstrap_backend:
-                    candidate.backend.enabled = True
-                # Prove the now-complete persisted form satisfies strict
-                # startup validation before any local state changes.
-                validate_config(candidate, collection_mode=True)
-
-                # This is intentionally before save_config/self.d.cfg/capture
-                # restart.  If threshold sync fails, the running capture stays
-                # on its prior coherent configuration rather than splitting
-                # camera, ROI and DB identities across two settings versions.
-                self._sync_thresholds_to_backend(cfg=candidate)
-
-            # In development this still restarts capture when its source path
-            # changes.  Factory save is accepted only after capture has become
-            # quiescent, so the next operator start necessarily uses the fully
-            # persisted candidate.
-            os.makedirs(dataset_path, exist_ok=True)
-            os.makedirs(overlay_path, exist_ok=True)
-            save_collection_config(candidate)
+            saved = save_settings(plan)
+            candidate = saved.candidate
+            capture_runtime_changed = saved.capture_runtime_changed
+            dataset_path = candidate.paths.dataset_dir
             self.d.cfg = candidate
-            if bootstrap_backend:
-                # The factory start gate intentionally marked monitoring as
-                # paused.  A successful, explicitly approved registration is
-                # the only path that clears that commissioning pause.
-                self.d.capture_paused_by_user = False
-                self.d._commissioning_block_announced = False
-            if registration is not None:
-                self.d._add_operating_log(
-                    "DB",
-                    "저장 완료",
-                    f"카메라 연결 정보 저장 (camera_id={registration.camera_id})",
-                )
-            else:
-                self.d._add_operating_log(
-                    "DB",
-                    "보류",
-                    "Backend 연동이 비활성화되어 로컬 설정만 저장함",
-                )
             self.d._add_operating_log("설정", "성공", dataset_path)
             self.d._add_operating_log(
                 "설정",
@@ -3422,8 +3299,8 @@ class SettingsDialog:
             self.close()
         except ConfigValidationError as exc:
             messagebox.showerror(
-                "안전 검증 실패",
-                f"설정이 현장 운영 조건을 만족하지 않습니다.\n\n{exc}",
+                "설정 저장 실패",
+                f"설정을 저장할 수 없습니다.\n\n{exc}",
                 parent=self.win,
             )
         except OSError as exc:
@@ -3431,73 +3308,12 @@ class SettingsDialog:
         except ValueError:
             messagebox.showerror("입력 오류", "숫자 설정값을 확인하세요.", parent=self.win)
         except Exception as exc:
-            self.d._add_operating_log("DB", "실패", str(exc))
+            self.d._add_operating_log("설정", "실패", str(exc))
             messagebox.showerror(
-                "카메라 정보 DB 저장 실패",
-                f"카메라 연결 정보를 저장하지 못했습니다.\n\n{exc}",
+                "설정 저장 실패",
+                f"설정을 저장하지 못했습니다.\n\n{exc}",
                 parent=self.win,
             )
-
-    def _sync_thresholds_to_backend(self, roi_entries=None, *, cfg=None):
-        """Synchronize one validated config before making it live locally.
-
-        ``cfg`` allows Settings save to prove backend threshold persistence
-        before it writes ``config.json`` or replaces ``self.d.cfg``.  ROI
-        editing keeps the default current dashboard config.
-        """
-
-        target_cfg = self.d.cfg if cfg is None else cfg
-        if not target_cfg.backend.enabled or not target_cfg.identity.db_camera_id:
-            raise RuntimeError(
-                "Backend 또는 카메라 DB ID가 없어 threshold를 저장할 수 없습니다."
-            )
-
-        from .threshold_api_client import sync_threshold_profiles
-
-        entries = target_cfg.roi.rois if roi_entries is None else roi_entries
-        roi_ids = [
-            (
-                entry.get("db_roi_id")
-                if isinstance(entry, dict)
-                else getattr(entry, "db_roi_id", None)
-            )
-            for entry in entries
-        ]
-        roi_ids = [roi_id for roi_id in roi_ids if roi_id is not None]
-        if not roi_ids:
-            self.d._add_operating_log(
-                "DB",
-                "시작",
-                "저장된 DB ROI ID가 없어 camera-wide threshold를 동기화합니다.",
-            )
-
-        result = sync_threshold_profiles(
-            base_url=target_cfg.backend.url,
-            timeout=bounded_backend_timeout(target_cfg.backend.timeout_sec),
-            camera_id=target_cfg.identity.db_camera_id,
-            roi_ids=roi_ids,
-            baseline_temp=target_cfg.roi.baseline_temp,
-            warning_delta=target_cfg.roi.warning_delta,
-            critical_delta=target_cfg.roi.critical_delta,
-            min_hotspot_size=target_cfg.hotspot.min_size,
-            min_hotspot_size_max=target_cfg.hotspot.min_size_max,
-            alarm_cooldown_sec=target_cfg.monitoring.alarm_cooldown_sec,
-        )
-        _file_log.info(
-            "backend ROI threshold sync success: camera_id=%s roi_ids=%s "
-            "created=%s updated=%s",
-            result.camera_id,
-            result.roi_ids,
-            result.created,
-            result.updated,
-        )
-        self.d._add_operating_log(
-            "DB",
-            "저장 완료",
-            f"ROI {len(result.roi_ids)}개 · 생성 {result.created}개 · "
-            f"갱신 {result.updated}개",
-        )
-        return result
 
 
 def _run_dashboard_loop() -> int:
@@ -3505,7 +3321,12 @@ def _run_dashboard_loop() -> int:
 
     with dashboard_runtime_scope():
         root = tk.Tk()
-        app = ProductDashboard(root)
+        try:
+            app = ProductDashboard(root)
+        except ConfigValidationError as exc:
+            messagebox.showerror("설정 오류", f"설정을 확인한 뒤 다시 실행하세요.\n\n{exc}", parent=root)
+            root.destroy()
+            return 2
         root.protocol("WM_DELETE_WINDOW", app.on_close)
         try:
             root.mainloop()
@@ -3516,10 +3337,13 @@ def _run_dashboard_loop() -> int:
 
 
 def main() -> int:
-    """Run the dashboard, holding the provisioned host lock in factory mode."""
+    """Run the dashboard under the appropriate Linux process lock."""
 
     if factory_mode_enabled():
         with DashboardInstanceLock():
+            return _run_dashboard_loop()
+    if os.name == "posix":
+        with DashboardInstanceLock(default_user_lock_path()):
             return _run_dashboard_loop()
     return _run_dashboard_loop()
 

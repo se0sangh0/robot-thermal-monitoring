@@ -17,8 +17,10 @@ import numpy as np
 import sys
 import os
 import glob
+import tempfile
+from pathlib import Path
 
-from ..config import load_config, resolve_runtime_path
+from ..config import factory_mode_enabled, load_config, require_approved_config, resolve_runtime_path
 
 thermal_pts = []
 rgb_pts = []
@@ -151,12 +153,43 @@ def _draw_button_bar(canvas, image_height, button_rects):
         )
 
 
+
+def _read_image(path):
+    """Decode an image from bytes so Windows Unicode paths work reliably."""
+    if not path:
+        return None
+    try:
+        data = Path(path).read_bytes()
+        if not data:
+            return None
+        return cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except (OSError, ValueError, cv2.error):
+        return None
+def _save_calibration(output_path, calibration_data, *, expected_config=None):
+    """Atomically publish the locally stored calibration."""
+    if expected_config is not None:
+        current = load_config(force_reload=True, strict=factory_mode_enabled(), reject_invalid=True, require_existing=True, cache_result=False)
+        require_approved_config(current, expected_config)
+    target = Path(output_path)
+    descriptor, staged_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent,
+    )
+    staged = Path(staged_name)
+    try:
+        with os.fdopen(descriptor, "wb") as calibration_file:
+            np.save(calibration_file, calibration_data)
+            calibration_file.flush()
+            os.fsync(calibration_file.fileno())
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+
 def run_calibration(
     thermal_path=None,
     rgb_path=None,
     event_pump=None,
     display_bounds=None,
-    result_callback=None,
+    expected_config=None,
 ):
     """GUI 또는 CLI에서 호출 가능한 캘리브레이션 진입점."""
     global thermal_pts, rgb_pts, pair_state, t_mouse_x, t_mouse_y, r_mouse_x, r_mouse_y
@@ -167,7 +200,8 @@ def run_calibration(
 
     # Calibration is a dashboard-owned tool.  It must not resurrect a missing
     # config via legacy fallback after the production startup gate accepted it.
-    cfg = load_config(force_reload=True)
+    cfg = load_config(force_reload=True, strict=factory_mode_enabled(), reject_invalid=True, require_existing=True, cache_result=False)
+    require_approved_config(cfg, expected_config)
     DATASET_DIR = str(resolve_runtime_path(cfg.paths.dataset_dir))
 
     if thermal_path is None:
@@ -186,8 +220,8 @@ def run_calibration(
                 matching_visual = os.path.splitext(thermal_path)[0] + "_visual.jpg"
                 rgb_path = matching_visual if matching_visual in visual_files else (visual_files[-1] if visual_files else None)
 
-    thermal = cv2.imread(thermal_path) if thermal_path else None
-    rgb = cv2.imread(rgb_path) if rgb_path else None
+    thermal = _read_image(thermal_path)
+    rgb = _read_image(rgb_path)
 
     if thermal is None:
         print(f"Thermal 이미지를 불러올 수 없습니다: {thermal_path}")
@@ -500,11 +534,6 @@ def run_calibration(
         "thermal_size": (thermal.shape[1], thermal.shape[0]),
         "visual_size": (rgb.shape[1], rgb.shape[0]),
     }
-    np.save(output_path, calib_data)
-    print(f"Homography saved: {output_path}")
-    print("Homography matrix:")
-    print(H)
-
     thermal_metrics = calibration_point_metrics(
         thermal_pts, thermal.shape[1], thermal.shape[0],
     )
@@ -525,19 +554,10 @@ def run_calibration(
         max_error,
     )
 
-    if result_callback is not None:
-        result_callback({
-            "thermal_points": thermal_arr.tolist(),
-            "visual_points": rgb_arr.tolist(),
-            "homography_matrix": H.tolist(),
-            "mean_error_px": mean_error,
-            "max_error_px": max_error,
-            "scale_ratio": float(
-                ((rgb.shape[1] * rgb.shape[0]) / (thermal.shape[1] * thermal.shape[0])) ** 0.5
-            ),
-            "result": "success",
-            "active": True,
-        })
+    _save_calibration(output_path, calib_data, expected_config=cfg)
+    print(f"Homography saved: {output_path}")
+    print("Homography matrix:")
+    print(H)
 
     pt = np.array([[[320, 240]]], dtype=np.float32)
     rgb_pt = cv2.perspectiveTransform(pt, H)
@@ -626,4 +646,4 @@ def _show_calibration_quality_dialog(
 if __name__ == "__main__":
     from ..operational_mode import exit_legacy_operation
 
-    exit_legacy_operation("python -m thermal_monitoring.tools.calibration")
+    exit_legacy_operation("python -m thermal_monitoring.ui.calibration")

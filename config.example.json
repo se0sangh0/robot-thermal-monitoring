@@ -11,11 +11,7 @@
     "robot_id": "Robot-01",
     "factory_name": "",
     "line_name": "",
-    "robot_name": "",
-    "factory_id": null,
-    "line_id": null,
-    "db_robot_id": null,
-    "db_camera_id": null
+    "robot_name": ""
   },
   "roi": {
     "x1": 0,

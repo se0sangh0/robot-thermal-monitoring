@@ -10,7 +10,7 @@ StartLimitBurst=3
 Type=simple
 User=robot-thermal-backend
 Group=robot-thermal-backend
-WorkingDirectory=/opt/robot-thermal-monitoring/current/Project_hotspot/backend
+WorkingDirectory=/opt/robot-thermal-monitoring/current/backend
 EnvironmentFile=/etc/robot-thermal-monitoring/backend.env
 # PID 1 reads this root-only file before the process drops privileges.
 Environment=ROBOT_THERMAL_MONITORING_BACKEND_ENV=/etc/robot-thermal-monitoring/backend.env

@@ -118,7 +118,7 @@ python dashboard.py
 │   ├── root.after() 콜백:
 │   │   └── refresh_now() → _schedule_analysis()
 │   │       → _analysis_executor.submit(_run_analysis_worker)
-│   │       → root.after(0, _apply_analysis_result)  ← 메인 스레드로 복귀
+│   │       → _post_to_ui(_apply_analysis_result)  ← UI 큐로 메인 스레드 전달
 │   └── stop_monitoring()
 │
 │   refresh_now()는 디스크에 저장된 최신 파일을 재분석할 뿐, 새로 카메라를 찍지
@@ -133,8 +133,9 @@ python dashboard.py
 │
 ├── ThreadPoolExecutor (_analysis_executor, max_workers=1):
 │   └── _run_analysis_worker()
-│       → _latest_pair() → _process_pair_to_dict()
-│       → root.after(0, _apply_analysis_result)  ← Tk 안전 핸드오프
+│       → monitoring.frame_analysis.analyze_latest()
+│       → analysis.frame_service.process_pair()
+│       → _post_to_ui(_apply_analysis_result)  ← Tk 안전 핸드오프
 │
 └── 임시 데몬 스레드:
     ├── _check_connection_async() 워커
@@ -406,7 +407,7 @@ exiftool  (외부 프로세스, config.json 또는 PATH에서 찾음)
 
 ### 10A. Homography 캘리브레이션 검증
 
-`tools/calibration.py`의 `run_calibration()`은 thermal/visual 이미지 파일명 stem을
+`ui/calibration.py`의 `run_calibration()`은 thermal/visual 이미지 파일명 stem을
 비교해 동일 캡처 사이클에서 온 쌍인지 검증한다. 불일치 시 경고를 출력하고
 Enter 확인 없이 계속하거나 Ctrl+C로 중단할 수 있다.
 

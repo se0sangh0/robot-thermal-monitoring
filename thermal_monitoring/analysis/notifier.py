@@ -316,11 +316,14 @@ def build_caption(
     temp: float,
     status: str,
     robot_id: str = "Robot-01",
+    roi_name: str | None = None,
 ) -> str:
     """Telegram 이미지 캡션용 메시지"""
+    roi_line = f"ROI     : {roi_name}\n" if roi_name else ""
     return (
         f"\u26a0\ufe0f Overheat Alarm\n\n"
         f"Temp    : {temp:.1f}\u2103\n"
+        f"{roi_line}"
         f"Status  : {status}"
     )
 
@@ -414,6 +417,9 @@ def send_alarm(
     robot_id: str = "Robot-01",
     alert_id: int | None = None,
     backend_url: str | None = None,
+    roi_name: str | None = None,
+    is_cancelled=None,
+    on_attempt=None,
 ) -> bool:
     """
     과열 알림 전송 (이미지 + 캡션).
@@ -421,7 +427,7 @@ def send_alarm(
     이미지가 없거나 전송 실패 시 텍스트만 전송합니다.
     환경변수가 없으면 콘솔에 dry-run 출력 후 True 반환.
     """
-    caption = build_caption(temp, status, robot_id)
+    caption = build_caption(temp, status, robot_id, roi_name=roi_name)
     _log.debug(
         "[DBG-NOTIFIER] send_alarm ENTER: alert_id=%s status=%s temp=%.1f image=%s",
         alert_id, status, temp, bool(image_path and os.path.isfile(image_path)),
@@ -451,12 +457,18 @@ def send_alarm(
 
     # 1. 이미지 + 캡션 전송 시도
     photo_sent = False
+    photo_attempted = False
     last_http_status: int | None = None
     last_error_message: str | None = None
 
     if os.path.isfile(image_path):
         try:
             with open(image_path, "rb") as photo:
+                if is_cancelled is not None and is_cancelled():
+                    return False
+                photo_attempted = True
+                if on_attempt is not None:
+                    on_attempt()
                 resp = requests.post(
                     f"{TELEGRAM_API}/bot{BOT_TOKEN}/sendPhoto",
                     data={"chat_id": CHAT_ID, "caption": caption},
@@ -480,8 +492,13 @@ def send_alarm(
         print(f"[Telegram] image not found: {image_path}")
 
     # 2. 이미지 전송 실패 시 텍스트만 전송
-    if not photo_sent:
+    cancelled = not photo_sent and is_cancelled is not None and is_cancelled()
+    if cancelled and not photo_attempted:
+        return False
+    if not photo_sent and not cancelled:
         try:
+            if on_attempt is not None:
+                on_attempt()
             resp = requests.post(
                 f"{TELEGRAM_API}/bot{BOT_TOKEN}/sendMessage",
                 data={"chat_id": CHAT_ID, "text": caption},
