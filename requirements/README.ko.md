@@ -43,8 +43,11 @@ python3.10 -m venv /opt/robot-thermal-monitoring/candidates/<release-id>/venv
 
 다음 항목은 pip constraint에 포함되지 않으며, 현장 OS와 장비에 맞춰 별도 검증한다.
 
-- `python3-tk`, `libgl1`, `exiftool`: GUI, OpenCV, FLIR 메타데이터 처리에 필요할 수
-  있는 OS 패키지
+- 소스 대시보드는 시작 화면에 Tk를 사용하므로 가상환경을 만든 Python과 같은 버전의
+  Tk가 필수다. Ubuntu 기본 Python은 `python3-tk`, deadsnakes의 Python 3.10은
+  `python3.10-tk`를 설치한다.
+- Ubuntu에서 OpenCV에는 `libgl1`, FLIR 메타데이터 처리에는 ExifTool
+  (`libimage-exiftool-perl`)을 사용한다.
 - `PySpin`/Spinnaker는 비운영 legacy 모듈에만 남아 있으며 공장 Dashboard
   기준선의 의존성이 아니다. 운영 경로는 FLIR GigE 카메라의 HTTP REST
   이미지 엔드포인트와 ExifTool을 사용한다.

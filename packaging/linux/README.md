@@ -201,6 +201,14 @@ tail -n 100 ~/.local/state/robot-thermal-monitoring-v2/logs/startup-error.log
 
 - `package architecture ... does not match system`이면 잘못된 CPU용 ZIP을 받은 것입니다.
 - `cannot open display` 또는 `$DISPLAY` 관련 오류이면 그래픽 데스크톱에서 실행합니다.
+- `No module named 'PIL._tkinter_finder'`가 나오면 빌드 담당자에게 로그를 전달합니다.
+  빌드 담당자는 venv를 활성화한 뒤 TAR를 푼 실행 파일 디렉터리에서
+  `pyi-archive_viewer -r -b ./robot-thermal-monitoring`을 실행해
+  PYZ 목록에 `PIL._tkinter_finder`가 있는지 확인합니다.
+- `libtk8.6.so` 또는 `libtcl8.6.so` 로딩 오류는 번들의 `_internal`을
+  `LD_LIBRARY_PATH`로 지정한 뒤 `_tkinter*.so`에 `ldd`를 실행해 확인합니다.
+  `init.tcl`이나 `tk.tcl`을 찾지 못하면 번들의 `_internal/_tcl_data`와
+  `_internal/_tk_data`에서 해당 파일을 확인합니다.
 - 카메라 연결 오류이면 장비 전원, 네트워크 대역과 환경설정의 카메라 IP를 확인합니다.
 - Backend 오류이면 Backend가 필요한 구성인지 먼저 확인합니다. Backend가 필요하지
   않다면 환경설정에서 연동을 비활성화합니다.
@@ -212,16 +220,65 @@ CI는 가상 화면에서 프로그램이 즉시 종료되지 않는지, `.deb` 
 
 ## 공장 고정 설치와 로컬 빌드
 
-공장용 `/opt/robot-thermal-monitoring/current` + systemd 배포는
-[공장 전환 런북](../../deployment/FACTORY_RUNBOOK.ko.md)을 따릅니다. portable `.deb`와
-공장 전환 절차를 섞어 사용하지 마십시오.
+공장용 `/opt/robot-thermal-monitoring/current`와 systemd의 설치 절차는 소스 저장소의
+`deployment/FACTORY_RUNBOOK.ko.md`에 있습니다.
+portable `.deb`와 공장 전환 절차를 섞어 사용하지 마십시오.
 
-Ubuntu 22.04의 해당 CPU 아키텍처에서 직접 패키지를 만들 때는 저장소 루트에서 다음
-명령을 사용합니다.
+### WSL에서 카메라 없이 소스 확인
+
+소스 대시보드와 빌드 venv에는 Python 3.10에 맞는 Tk가 필수입니다.
+Ubuntu 22.04 기본 Python은 `python3-tk`, deadsnakes의 Python 3.10은
+`python3.10-tk`를 설치합니다. 가상 화면용 `xvfb`와 `xauth`를 준비한 뒤
+저장소 루트에서 실행합니다.
 
 ```sh
-bash packaging/linux/build.sh 2.0.0
-bash packaging/linux/smoke-test.sh \
-  .packaging-build/$(dpkg --print-architecture)/dist/robot-thermal-monitoring \
-  $(dpkg --print-architecture)
+python3.10 -m venv "$HOME/.venvs/thermoguard-pkg"
+. "$HOME/.venvs/thermoguard-pkg/bin/activate"
+python -m pip install -c requirements/factory-runtime.constraints.txt Pillow
+env -u WAYLAND_DISPLAY -u DISPLAY xvfb-run -a python packaging/linux/check-imagetk.py
 ```
+
+이 검사는 메모리의 RGBA 픽셀을 `ImageTk.PhotoImage`에 전달하고 Tk에서 RGB
+`(19, 91, 173)`를 다시 읽습니다. 카메라와 DB 접속은 필요하지 않습니다.
+전체 소스 테스트는 저장소 `README.md`의 ‘WSL에서 전체 테스트 실행’ 절에 따라
+로컬 테스트 파일을 준비한 뒤 `bash scripts/wsl/run_tests.sh`로 실행합니다.
+이 스크립트는 테스트 전용 venv를 사용합니다.
+
+### Ubuntu 22.04에서 실제 배포 파일 검증
+
+`amd64`와 `arm64`에서 각각 빌드합니다. 저장소 `.github/workflows/build-linux.yml`의
+`Install build and smoke-test system packages` 단계에 있는 시스템 패키지를 준비한 뒤
+Python 3.10 venv를 활성화하고 저장소 루트에서 실행합니다.
+
+```sh
+python -m pip install -r requirements/factory-runtime.in 'pyinstaller==6.16.0'
+arch=$(dpkg --print-architecture)
+version=2.0.0+local1
+bash packaging/linux/build.sh "$version"
+(cd dist-packaging && sha256sum -c "SHA256SUMS-$arch")
+bash packaging/linux/smoke-test.sh \
+  "dist-packaging/robot-thermal-monitoring-linux-$arch-$version.tar.gz" "$arch"
+```
+
+TAR 검사는 압축을 풀어 ELF 아키텍처와 설정·자격 증명·촬영 데이터·로그의 포함 여부를
+확인합니다. 이어서 대시보드를 Xvfb에서 15초 동안 실행해 기본 `config.json` 생성을
+검사합니다.
+
+배포 패키지에는 PyInstaller가 Tcl/Tk 라이브러리와 데이터를 동봉합니다. DEB 설치를
+검증하려면 빌드 venv와 `python3-tk`가 없는 같은 아키텍처의 Ubuntu 22.04를 준비합니다.
+장비망에서 분리한 테스트 호스트의 새 일반 사용자로 다음 명령을 실행합니다.
+
+```sh
+arch=$(dpkg --print-architecture)
+version=2.0.0+local1
+sudo apt update
+sudo apt install "./dist-packaging/robot-thermal-monitoring_${version}_${arch}.deb" xvfb xauth
+status=0
+env -u WAYLAND_DISPLAY -u DISPLAY xvfb-run -a \
+  timeout --signal=TERM 15s /usr/bin/robot-thermal-monitoring || status=$?
+test "$status" -eq 124 && test -s "${XDG_CONFIG_HOME:-$HOME/.config}/robot-thermal-monitoring-v2/config.json"
+```
+
+워크플로의 `Install and smoke-test Debian package` 단계에서는 두 번째 실행이
+종료 코드 1과 `already running` 메시지를 반환하는지, 첫 실행 종료 후 같은
+사용자가 다시 시작할 수 있는지까지 확인합니다.

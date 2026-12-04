@@ -168,6 +168,10 @@ venv의 연결·서비스 재기동 순서는 아래 전환 절에서만 수행�
 
 ### 0.3 후보 venv 검증과 불변 승격
 
+소스 대시보드를 실행할 호스트에는 후보 venv를 만드는 Python과 같은 버전의 Tk가
+필수다. Ubuntu 기본 Python은 `python3-tk`, deadsnakes의 Python 3.10은
+`python3.10-tk`를 설치한다.
+
 후보 venv는 [`requirements/README.ko.md`](../requirements/README.ko.md)의 절차대로
 `/opt/robot-thermal-monitoring/candidates/<release-id>/venv`에 먼저 만든다. 후보는 release를 만들 때
 검증한 동일한 staging source와 승인된 wheelhouse/네트워크 정책만 사용하며,

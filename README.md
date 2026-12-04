@@ -120,12 +120,16 @@ python -m pip install -r requirements.txt
 python -m pip install pytest
 ```
 
-Linux에서는 GUI와 FLIR 메타데이터 처리를 위해 시스템 패키지가 추가로 필요할 수
-있습니다.
+소스 대시보드는 시작 화면의 아이콘을 그릴 때 Tk를 사용합니다. Ubuntu 기본 Python에는
+`python3-tk`가 필수입니다. OpenCV용 `libgl1`과 FLIR 메타데이터를 읽는 ExifTool도
+함께 설치합니다.
 
 ```bash
-sudo apt install exiftool python3-tk libgl1
+sudo apt install python3-tk libgl1 libimage-exiftool-perl
 ```
+
+deadsnakes의 Python 3.10으로 가상환경을 만들었다면 해당 버전의 Tk 패키지인
+`python3.10-tk`를 설치합니다.
 
 개발 환경에서는 환경변수 파일을 만들고 실제 값을 입력합니다.
 
