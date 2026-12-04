@@ -14,7 +14,8 @@ a = Analysis(
     # Runtime/site state is deliberately excluded. The launcher or the
     # application creates config and log files outside the immutable bundle.
     datas=[],
-    hiddenimports=[],
+    # On Linux Pillow's _imagingtk C extension imports this helper by name.
+    hiddenimports=['PIL._tkinter_finder'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

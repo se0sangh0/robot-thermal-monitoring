@@ -29,6 +29,8 @@ jobs:
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      PACKAGE_VERSION: ${{ inputs.version || format('2.0.{0}', github.run_number) }}
 
     steps:
       - name: Check out source
@@ -38,7 +40,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          forbidden=$(git ls-files | grep -E '(^|/)(.*\.env|config\.json|thermal_to_rgb\.npy|thermal_dataset/|.*\.(key|p12))$' || true)
+          forbidden=$(git --glob-pathspecs ls-files -- '**/*.env' '**/.env.*' \
+            '**/config.json' '**/thermal_to_rgb.npy' '**/*.log' '**/*.key' '**/*.p12' \
+            '**/logs/**' '**/thermal_dataset/**' \
+            ':(exclude,glob)**/.env.example')
           if [[ -n "$forbidden" ]]; then
             printf 'Forbidden tracked runtime files:\n%s\n' "$forbidden" >&2
             exit 1
@@ -88,16 +93,14 @@ jobs:
             pyinstaller==6.16.0
           .venv-linux/bin/python -m pip check
 
-      - name: Verify Python imports
+      - name: Verify source imports and Pillow-to-Tk pixel transfer
         shell: bash
         run: |
           set -euo pipefail
           .venv-linux/bin/python - <<'PY'
           import platform
-          import tkinter
           import cv2
           import numpy
-          import PIL
           import requests
 
           print(platform.platform())
@@ -105,6 +108,8 @@ jobs:
           print("numpy", numpy.__version__)
           print("opencv", cv2.__version__)
           PY
+          env -u WAYLAND_DISPLAY -u DISPLAY xvfb-run -a \
+            .venv-linux/bin/python packaging/linux/check-imagetk.py
 
       - name: Verify portable config-relative paths
         shell: bash
@@ -195,8 +200,6 @@ jobs:
 
       - name: Build tar and deb packages
         shell: bash
-        env:
-          PACKAGE_VERSION: ${{ inputs.version || format('2.0.{0}', github.run_number) }}
         run: |
           set -euo pipefail
           export PATH="$GITHUB_WORKSPACE/.venv-linux/bin:$PATH"
@@ -217,25 +220,23 @@ jobs:
           fi
           sha256sum -c "$checksum_file"
 
-      - name: Run virtual-display GUI smoke test
+      - name: Run packaged dashboard from tarball under Xvfb
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$GITHUB_WORKSPACE/.venv-linux/bin:$PATH"
           bash packaging/linux/smoke-test.sh \
-            "$GITHUB_WORKSPACE/.packaging-build/${{ matrix.arch }}/dist/robot-thermal-monitoring" \
+            "dist-packaging/robot-thermal-monitoring-linux-${{ matrix.arch }}-$PACKAGE_VERSION.tar.gz" \
             "${{ matrix.arch }}"
 
       - name: Inspect Debian package
         shell: bash
         run: |
           set -euo pipefail
-          deb=$(find dist-packaging -maxdepth 1 \
-            -name "robot-thermal-monitoring_*_${{ matrix.arch }}.deb" -print -quit)
-          test -n "$deb"
+          deb="dist-packaging/robot-thermal-monitoring_${PACKAGE_VERSION}_${{ matrix.arch }}.deb"
           dpkg-deb --info "$deb"
           dpkg-deb --contents "$deb"
           test "$(dpkg-deb --field "$deb" Package)" = "robot-thermal-monitoring"
+          test "$(dpkg-deb --field "$deb" Version)" = "$PACKAGE_VERSION"
           test "$(dpkg-deb --field "$deb" Architecture)" = "${{ matrix.arch }}"
           extract_root=$(mktemp -d)
           trap 'rm -rf "$extract_root"' EXIT
@@ -250,9 +251,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          deb=$(find dist-packaging -maxdepth 1 \
-            -name "robot-thermal-monitoring_*_${{ matrix.arch }}.deb" -print -quit)
-          test -n "$deb"
+          deb="dist-packaging/robot-thermal-monitoring_${PACKAGE_VERSION}_${{ matrix.arch }}.deb"
           smoke_home=$(mktemp -d)
           first_pid=""
           cleanup() {
@@ -334,8 +333,8 @@ jobs:
         with:
           name: robot-thermal-monitoring-ubuntu22-${{ matrix.arch }}
           path: |
-            dist-packaging/*${{ matrix.arch }}*.deb
-            dist-packaging/*${{ matrix.arch }}*.tar.gz
+            dist-packaging/robot-thermal-monitoring_${{ env.PACKAGE_VERSION }}_${{ matrix.arch }}.deb
+            dist-packaging/robot-thermal-monitoring-linux-${{ matrix.arch }}-${{ env.PACKAGE_VERSION }}.tar.gz
             dist-packaging/SHA256SUMS-${{ matrix.arch }}
           if-no-files-found: error
           retention-days: 30
